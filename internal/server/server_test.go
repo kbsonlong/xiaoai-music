@@ -498,3 +498,29 @@ func TestSearchEndpoint(t *testing.T) {
 		t.Fatalf("空 q 应 400+error，实际 %d: %s", code, body)
 	}
 }
+
+// POST /api/volume：delta 相对增减与 volume 绝对设置（Web UI 音量按钮）。
+func TestVolumeEndpoint(t *testing.T) {
+	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15) // 初始音量 15
+
+	code, body := h.post("/api/volume", `{"delta":10}`)
+	if code != 200 || !contains(body, `"volume":25`) {
+		t.Fatalf("delta=10 应得 volume=25，实际 %d: %s", code, body)
+	}
+	code, body = h.post("/api/volume", `{"volume":0}`)
+	if code != 200 || !contains(body, `"volume":0`) {
+		t.Fatalf("volume=0 应得 volume=0，实际 %d: %s", code, body)
+	}
+	// 两个都对时 volume（绝对值）优先
+	code, body = h.post("/api/volume", `{"volume":50,"delta":10}`)
+	if code != 200 || !contains(body, `"volume":50`) {
+		t.Fatalf("volume 与 delta 同给应 volume 优先，实际 %d: %s", code, body)
+	}
+	// 缺字段 / 坏 JSON → 400
+	if code, body := h.post("/api/volume", `{}`); code != 400 {
+		t.Fatalf("空体应 400，实际 %d: %s", code, body)
+	}
+	if code, body := h.post("/api/volume", `not-json`); code != 400 {
+		t.Fatalf("坏 JSON 应 400，实际 %d: %s", code, body)
+	}
+}

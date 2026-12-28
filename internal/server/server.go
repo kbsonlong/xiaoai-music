@@ -35,6 +35,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pause", s.simple(func() { s.ctl.arb.Pause() }))
 	mux.HandleFunc("POST /api/resume", s.simple(func() { s.ctl.arb.Resume() }))
 	mux.HandleFunc("POST /api/skip", s.simple(func() { s.ctl.arb.Skip() }))
+	mux.HandleFunc("POST /api/volume", s.handleVolume)
 	mux.HandleFunc("POST /api/library/rescan", s.handleRescan)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
@@ -178,6 +179,44 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": out})
+}
+
+// volumeReq 音量请求体：volume（绝对值）与 delta（相对增减）二选一，
+// 都给时 volume 优先。
+type volumeReq struct {
+	Volume *int `json:"volume"`
+	Delta  *int `json:"delta"`
+}
+
+// handleVolume 处理 POST /api/volume：设置或增减统一音量（Controller
+// 已夹紧 0-100）。返回设置后的实际音量，Web UI 的 ± 按钮直接用 delta。
+func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, playBodyLimit)
+	var req volumeReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	var applied bool
+	switch {
+	case req.Volume != nil:
+		applied = true
+		if err := s.ctl.SetVolume(*req.Volume); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	case req.Delta != nil:
+		applied = true
+		if err := s.ctl.AddVolume(*req.Delta); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if !applied {
+		writeErr(w, http.StatusBadRequest, "volume 或 delta 必填其一")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"volume": s.ctl.Volume()})
 }
 
 // writeJSON 统一 JSON 成功响应。
