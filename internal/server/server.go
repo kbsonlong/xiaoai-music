@@ -1,0 +1,156 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/kbsonlong/xiaoai-music/internal/arbiter"
+	"github.com/kbsonlong/xiaoai-music/internal/library"
+)
+
+// resolveTimeout 是 /api/play 解析（在线搜索+取链）的硬超时。
+const resolveTimeout = 15 * time.Second
+
+// Server 承载 REST API + 音频流。全部端点走同一 JSON 错误格式
+// {"error": "..."}；/health 一并挂在这里，main 只需挂 Handler()。
+type Server struct {
+	ctl *Controller
+	lib *library.Library
+	arb *arbiter.Arbiter
+}
+
+// New 构造 HTTP 服务。
+func New(ctl *Controller, lib *library.Library, arb *arbiter.Arbiter) *Server {
+	return &Server{ctl: ctl, lib: lib, arb: arb}
+}
+
+// Handler 返回全部路由（含 /health 与 /audio/）。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/play", s.handlePlay)
+	mux.HandleFunc("POST /api/pause", s.simple(func() { s.ctl.arb.Pause() }))
+	mux.HandleFunc("POST /api/resume", s.simple(func() { s.ctl.arb.Resume() }))
+	mux.HandleFunc("POST /api/skip", s.simple(func() { s.ctl.arb.Skip() }))
+	mux.HandleFunc("POST /api/library/rescan", s.handleRescan)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.Handle("GET /audio/", s.lib.AudioHandler())
+	mux.HandleFunc("GET /health", handleHealth)
+	return mux
+}
+
+// handleHealth 存活探针（保留 main.go 原语义）。
+func handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "xiaoai-music"})
+}
+
+// playReq 是 POST /api/play 的请求体。
+type playReq struct {
+	Query string `json:"query"`
+	Now   bool   `json:"now"` // true=打断替换（PlayNow）；false=追加队列（Enqueue）
+}
+
+// handlePlay 统一入口：query 先走 Resolver（本地优先，在线兜底），
+// 再按 now 分流到 PlayNow/Enqueue。
+func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
+	var req playReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if req.Query == "" {
+		writeErr(w, http.StatusBadRequest, "query 不能为空")
+		return
+	}
+	// Resolve 涉在线搜索+取链，给硬超时防请求悬挂。
+	ctx := r.Context()
+	// 复用 Controller 的指令语义；解析超时由 Resolver 的 ctx 控制。
+	// （HTTP 请求自带客户端超时，这里再兜一层。）
+	cctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	if err := s.ctl.Play(cctx, req.Query, req.Now); err != nil {
+		if errors.Is(err, ErrNoPlayableSource) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "now": req.Now, "query": req.Query})
+}
+
+// simple 包装无参数指令端点（pause/resume/skip）。
+func (s *Server) simple(fn func()) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		fn()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+// handleRescan 重新扫描本地曲库。
+func (s *Server) handleRescan(w http.ResponseWriter, _ *http.Request) {
+	if err := s.lib.Rescan(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tracks": len(s.lib.Tracks())})
+}
+
+// statusResp 是 GET /api/status 的响应：arbiter 快照 + 统一音量。
+// LastErr 透出（为什么没声音），Current/Queue 摘要只留可读字段。
+type statusResp struct {
+	Playing bool         `json:"playing"`
+	Paused  bool         `json:"paused"`
+	Volume  int          `json:"volume"`
+	Current *trackBrief  `json:"current"`
+	Queue   []trackBrief `json:"queue"`
+	LastErr string       `json:"lastErr,omitempty"`
+}
+
+// trackBrief 是 Item 的对外摘要。
+type trackBrief struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Artist string `json:"artist"`
+	Source string `json:"source"`
+	URL    string `json:"url"`
+}
+
+func brief(it arbiter.Item) trackBrief {
+	return trackBrief{ID: it.Track.ID, Title: it.Track.Title, Artist: it.Track.Artist, Source: it.Track.Source, URL: it.URL}
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	snap := s.arb.Snapshot()
+	resp := statusResp{
+		Playing: snap.Playing,
+		Paused:  snap.Paused,
+		Volume:  s.ctl.Volume(),
+		Queue:   make([]trackBrief, 0, len(snap.Queue)),
+	}
+	if snap.Current != nil {
+		b := brief(*snap.Current)
+		resp.Current = &b
+	}
+	for _, it := range snap.Queue {
+		resp.Queue = append(resp.Queue, brief(it))
+	}
+	if snap.LastErr != nil {
+		resp.LastErr = snap.LastErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// writeJSON 统一 JSON 成功响应。
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeErr 统一 JSON 错误响应：{"error": "..."}。
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}

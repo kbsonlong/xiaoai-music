@@ -52,7 +52,12 @@ func (s *stubSpeaker) SetVolume(v int) error {
 	return nil
 }
 
-func (s *stubSpeaker) Pause() error { return nil }
+func (s *stubSpeaker) Pause() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ops = append(s.ops, "pause")
+	return nil
+}
 
 func (s *stubSpeaker) Stop() error {
 	s.mu.Lock()
@@ -457,4 +462,122 @@ func TestStopPlayNowPriority(t *testing.T) {
 	if snap := a.Snapshot(); snap.Current == nil || snap.Current.Track.ID != "t3" || !snap.Playing {
 		t.Fatalf("最终应播 t3，实际 %+v", snap)
 	}
+}
+
+// --- Pause / Resume / SetVolume（Task 15）---
+
+// 暂停 → 轮询不把暂停态当曲终清当前曲；恢复 → 重推当前曲。
+func TestPauseThenResume(t *testing.T) {
+	sp := &stubSpeaker{}
+	// 短轮询周期：验证暂停期间多个 tick 不会清掉当前曲。
+	a := New(sp, -1, 15*time.Millisecond)
+	a.Start()
+	defer a.Close()
+
+	a.PlayNow(Item{Track: track("t1"), URL: "http://x/1.mp3"})
+	waitFor(t, func() bool { return sp.countOp("play:") == 1 }, "t1 应开始播放")
+
+	a.Pause()
+	waitFor(t, func() bool { return sp.countOp("pause") == 1 }, "应调用音箱 pause")
+	waitFor(t, func() bool {
+		snap := a.Snapshot()
+		return snap.Paused && !snap.Playing
+	}, "快照应为暂停态")
+
+	// 暂停态下跑过多个轮询周期，当前曲必须仍在（不被当曲终清掉）。
+	time.Sleep(60 * time.Millisecond)
+	snap := a.Snapshot()
+	if snap.Current == nil || snap.Current.Track.ID != "t1" {
+		t.Fatalf("暂停期间当前曲不应被轮询清掉: %+v", snap)
+	}
+
+	a.Resume()
+	waitFor(t, func() bool { return sp.countOp("play:") == 2 }, "Resume 应重推当前曲")
+	waitFor(t, func() bool {
+		snap := a.Snapshot()
+		return snap.Playing && !snap.Paused
+	}, "恢复后应为播放态")
+}
+
+// 空闲时 Pause 是 no-op（不调用音箱），Resume 无当前曲也是 no-op。
+func TestPauseResumeIdleNoop(t *testing.T) {
+	sp := &stubSpeaker{}
+	a := New(sp, -1, 20*time.Millisecond)
+	a.Start()
+	defer a.Close()
+
+	a.Pause()
+	a.Resume()
+	time.Sleep(50 * time.Millisecond)
+	if n := sp.countOp("pause"); n != 0 {
+		t.Fatalf("空闲 Pause 不应触达音箱，实际 %d 次", n)
+	}
+	if n := sp.countOp("play:"); n != 0 {
+		t.Fatalf("空闲 Resume 不应推流，实际 %d 次", n)
+	}
+}
+
+// PlayNow 打断暂停态：暂停中点新歌应解除暂停并播出新曲。
+func TestPlayNowClearsPaused(t *testing.T) {
+	sp := &stubSpeaker{}
+	a := New(sp, -1, 20*time.Millisecond)
+	a.Start()
+	defer a.Close()
+
+	a.PlayNow(Item{Track: track("t1"), URL: "http://x/1.mp3"})
+	waitFor(t, func() bool { return sp.countOp("play:") == 1 }, "t1 应开始播放")
+	a.Pause()
+	waitFor(t, func() bool { return sp.countOp("pause") == 1 }, "应调用音箱 pause")
+
+	a.PlayNow(Item{Track: track("t2"), URL: "http://x/2.mp3"})
+	waitFor(t, func() bool { return sp.countOp("play:") == 2 }, "t2 应打断播出")
+	snap := a.Snapshot()
+	if snap.Paused || !snap.Playing || snap.Current.Track.ID != "t2" {
+		t.Fatalf("打断后应为播放 t2 且非暂停: %+v", snap)
+	}
+}
+
+// SetVolume：立即作用于音箱 + 后续推流沿用新值 + 夹紧 0-100。
+func TestSetVolumeRuntime(t *testing.T) {
+	sp := &stubSpeaker{}
+	a := New(sp, -1, 20*time.Millisecond) // 构造期禁音量
+	a.Start()
+	defer a.Close()
+
+	a.SetVolume(150) // 越界夹紧到 100
+	waitFor(t, func() bool { return sp.countOp("volume:100") == 1 }, "150 应夹紧为 100")
+
+	a.SetVolume(-5)
+	waitFor(t, func() bool { return sp.countOp("volume:0") == 1 }, "-5 应夹紧为 0")
+
+	a.SetVolume(55)
+	waitFor(t, func() bool { return sp.countOp("volume:55") == 1 }, "应立即设 55")
+
+	a.PlayNow(Item{Track: track("t1"), URL: "http://x/1.mp3"})
+	waitFor(t, func() bool { return sp.countOp("volume:55") == 2 }, "推流前应沿用运行期音量 55")
+
+	if v := a.Snapshot().Volume; v != 55 {
+		t.Fatalf("快照 Volume 应为 55，实际 %d", v)
+	}
+}
+
+// 暂停中 Skip：音箱里的挂起流也要停掉（回归：曾只判 wasPlaying 导致
+// 暂停态跳过后旧流悬在音箱上）。
+func TestSkipWhilePausedStopsSpeaker(t *testing.T) {
+	sp := &stubSpeaker{}
+	a := New(sp, -1, 20*time.Millisecond)
+	a.Start()
+	defer a.Close()
+
+	a.PlayNow(Item{Track: track("t1"), URL: "http://x/1.mp3"})
+	waitFor(t, func() bool { return sp.countOp("play:") == 1 }, "t1 应开始播放")
+	a.Pause()
+	waitFor(t, func() bool { return sp.countOp("pause") == 1 }, "应暂停")
+
+	a.Skip()
+	waitFor(t, func() bool { return sp.countOp("stop") == 1 }, "暂停中 Skip 应停音箱")
+	waitFor(t, func() bool {
+		snap := a.Snapshot()
+		return snap.Current == nil && !snap.Playing && !snap.Paused
+	}, "跳过后应回到空闲")
 }

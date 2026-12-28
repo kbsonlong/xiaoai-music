@@ -56,6 +56,10 @@ type Snapshot struct {
 	Queue []Item
 	// Playing 表示我们推的流正在音箱上播放。
 	Playing bool
+	// Paused 表示当前曲被 Pause 暂停（与 Playing 互斥）。
+	Paused bool
+	// Volume 是本进程最近一次设置的统一音量（0-100）。
+	Volume int
 	// LastErr 是最近一次推流（startItem）失败的原因：推流成功后清空，
 	// 供外部观测「为什么没声音」。无失败记录时为 nil。
 	LastErr error
@@ -81,6 +85,11 @@ type Arbiter struct {
 	pendingStop bool  // Stop 待执行
 	pendingAuto bool  // Enqueue 空闲补播待执行（与显式指令同轮消化，避免竞态）
 	lastErr     error // 最近一次推流失败原因；成功推流后清空（可观测性）
+
+	pendingPause  bool // Pause 待执行
+	pendingResume bool // Resume 待执行
+	pendingVol    *int // SetVolume 待执行（非 nil 时应用）
+	paused        bool // 暂停中：轮询不得曲终续播/清当前曲
 
 	notify    chan struct{} // 指令到来信号（缓冲 1，合并连发）
 	stopCh    chan struct{} // Close 信号
@@ -164,11 +173,48 @@ func (a *Arbiter) Stop() {
 	a.nudge()
 }
 
+// Pause 暂停当前曲：保留队列与当前曲指针，Resume 可继续。
+// 空闲时是 no-op（只落暂停标记，不影响后续指令）。
+func (a *Arbiter) Pause() {
+	a.mu.Lock()
+	a.pendingPause = true
+	a.mu.Unlock()
+	a.nudge()
+}
+
+// Resume 恢复播放。v1 最小实现：重推当前曲的流（从头播放）；
+// ubus 无「从暂停位置续播」接口，位置续播留给 v2。无当前曲时是 no-op。
+func (a *Arbiter) Resume() {
+	a.mu.Lock()
+	a.pendingResume = true
+	a.mu.Unlock()
+	a.nudge()
+}
+
+// SetVolume 运行期调整统一音量（0-100 夹紧）：立即作用于音箱，并且
+// 后续每次推流沿用新值（startItem 以 a.volume 为准）。负值语义对齐 New：
+// ≤-100 的入参经夹紧后落 0，因此这里不允许负值——disable 语义只在
+// 构造期有效。为何不直连 Speaker：音箱控制权归轮询 goroutine 独占，
+// 从外部并发调用会破坏「唯一写者」纪律。
+func (a *Arbiter) SetVolume(v int) {
+	if v < 0 {
+		v = 0
+	} else if v > 100 {
+		v = 100
+	}
+	a.mu.Lock()
+	a.pendingVol = &v
+	a.mu.Unlock()
+	a.nudge()
+}
+
 // Snapshot 返回当前曲 + 队列 + playing + 最近推流错误的只读快照。
+// Volume 是本进程最近一次设置的统一音量（未设过 = New 传入值），
+// 不是音箱侧实时值；Paused 表示当前曲处于暂停。
 func (a *Arbiter) Snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s := Snapshot{Playing: a.playing, LastErr: a.lastErr}
+	s := Snapshot{Playing: a.playing, LastErr: a.lastErr, Volume: a.volume, Paused: a.paused}
 	if a.current != nil {
 		c := *a.current
 		s.Current = &c
@@ -217,11 +263,17 @@ func (a *Arbiter) onCommand() {
 		stopReq := a.pendingStop
 		playItem := a.pendingPlay
 		skipReq := a.pendingSkip
+		pauseReq := a.pendingPause
+		resumeReq := a.pendingResume
+		volReq := a.pendingVol
 		autoReq := a.pendingAuto
 		a.pendingStop = false
 		a.pendingPlay = nil
 		a.pendingSkip = false
 		a.pendingAuto = false
+		a.pendingPause = false
+		a.pendingResume = false
+		a.pendingVol = nil
 		wasPlaying := a.playing
 		a.mu.Unlock()
 
@@ -234,6 +286,7 @@ func (a *Arbiter) onCommand() {
 			a.queue = nil
 			a.current = nil
 			a.playing = false
+			a.paused = false // 打断性指令一律解除暂停态
 			a.mu.Unlock()
 		case playItem != nil: // 打断：先 Stop 再推新流，PlayNow 清队列
 			if wasPlaying {
@@ -241,13 +294,13 @@ func (a *Arbiter) onCommand() {
 			}
 			a.mu.Lock()
 			a.queue = nil
+			a.paused = false
 			a.mu.Unlock()
 			a.startItem(*playItem)
 		case skipReq: // 停当前 + 播下一首
-			if wasPlaying {
-				a.sp.Stop()
-			}
 			a.mu.Lock()
+			wasPaused := a.paused
+			a.paused = false
 			var next *Item
 			if len(a.queue) > 0 {
 				it := a.queue[0]
@@ -259,9 +312,35 @@ func (a *Arbiter) onCommand() {
 				a.playing = false
 			}
 			a.mu.Unlock()
+			// 暂停中跳过同样要停掉音箱里的挂起流（否则旧流一直悬在暂停态）。
+			if wasPlaying || wasPaused {
+				a.sp.Stop()
+			}
 			if next != nil {
 				a.startItem(*next)
 			}
+		case pauseReq: // 暂停当前曲：保留队列与当前曲，轮询侧靠 paused 不抢
+			a.mu.Lock()
+			hasCur := a.current != nil
+			a.paused = true
+			a.playing = false
+			a.mu.Unlock()
+			if hasCur {
+				a.sp.Pause()
+			}
+		case resumeReq: // 恢复：v1 重推当前曲（从头播）；无当前曲自然落空
+			a.mu.Lock()
+			cur := a.current
+			a.paused = false
+			a.mu.Unlock()
+			if cur != nil {
+				a.startItem(*cur)
+			}
+		case volReq != nil: // 运行期音量：立即生效，后续推流沿用
+			a.mu.Lock()
+			a.volume = *volReq
+			a.mu.Unlock()
+			a.sp.SetVolume(*volReq)
 		case autoReq: // 空闲补播（Enqueue 唤醒路径）；已被其他指令抢先则自然落空
 			a.mu.Lock()
 			idle := a.current == nil && !a.playing && len(a.queue) > 0
@@ -291,6 +370,7 @@ func (a *Arbiter) startItem(it Item) error {
 	a.mu.Lock()
 	a.current = &it
 	a.playing = err == nil
+	a.paused = false // 推流即覆盖暂停态
 	if err != nil {
 		a.lastErr = err // 失败留痕，供 Snapshot 观测；推流成功即清空
 	} else {
@@ -305,10 +385,12 @@ func (a *Arbiter) startItem(it Item) error {
 func (a *Arbiter) onTick() {
 	a.mu.Lock()
 	cur := a.current
+	paused := a.paused
 	sinceStart := time.Since(a.lastStart)
 	a.mu.Unlock()
 	// 空闲（无当前曲）：空队列不动作，不占音箱。
-	if cur == nil {
+	// 暂停中：状态 ≠ playing 是预期行为，绝不能当「曲终」清当前曲/续播。
+	if cur == nil || paused {
 		return
 	}
 	// 刚推流不到一个周期：音箱状态可能滞后（缓冲中），宽限一轮。
