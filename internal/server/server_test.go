@@ -156,6 +156,7 @@ type harness struct {
 	ts  *httptest.Server
 	arb *arbiter.Arbiter
 	tmp string
+	srv *Server // 与 ts 同源的 Server（测试注入 QRLogin 桩用）
 }
 
 func newHarness(t *testing.T, net *stubNet, vol int) *harness {
@@ -185,9 +186,11 @@ func newHarness(t *testing.T, net *stubNet, vol int) *harness {
 	ctl := NewController(arb, res, vol, nil)
 	ctl.Start()
 	t.Cleanup(ctl.Close)
-	ts := httptest.NewServer(New(ctl, lib, arb).Handler())
+	svr := New(ctl, lib, arb) // 暴露 Server：扫码登录测试用 SetQRLogin 注入桩
+	ts := httptest.NewServer(svr.Handler())
 	t.Cleanup(ts.Close)
-	return &harness{t: t, sp: sp, net: net, lib: lib, fc: fc, ctl: ctl, ts: ts, arb: arb, tmp: tmp}
+	h := &harness{t: t, sp: sp, net: net, lib: lib, fc: fc, ctl: ctl, ts: ts, arb: arb, tmp: tmp, srv: svr}
+	return h
 }
 
 // post 向测试服务器发 JSON POST 并返回响应。
@@ -522,5 +525,118 @@ func TestVolumeEndpoint(t *testing.T) {
 	}
 	if code, body := h.post("/api/volume", `not-json`); code != 400 {
 		t.Fatalf("坏 JSON 应 400，实际 %d: %s", code, body)
+	}
+}
+
+// ---- 扫码登录端点（Task 19+，用户指令提前自 v2） ----
+
+// stubQR 实现 QRLogin（无网络）：固定 QRStart + 状态序列 + 可变会话。
+type stubQR struct {
+	mu      sync.Mutex
+	start   *mina.QRStart
+	states  []mina.QRStatus // 顺序返回，末尾状态驻留
+	i       int
+	session *mina.Session
+}
+
+func (s *stubQR) StartQRLogin() (*mina.QRStart, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.start, nil
+}
+
+func (s *stubQR) PollQRLogin() mina.QRStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.states) == 0 {
+		return mina.QRStatus{State: mina.QRWaiting}
+	}
+	if s.i >= len(s.states) {
+		s.i = len(s.states) - 1 // 驻留最后状态，避免越界
+	}
+	st := s.states[s.i]
+	s.i++
+	return st
+}
+
+func (s *stubQR) Session() *mina.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.session
+}
+
+// 未注入 QRLogin：两个扫码端点都应 501，status 不带 mina 字段。
+func TestQREndpointsUnavailable(t *testing.T) {
+	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
+	if code, body := h.post("/api/login/qr/start", ""); code != 501 {
+		t.Fatalf("未注入引擎的 start 应 501，实际 %d: %s", code, body)
+	}
+	if code, body := h.get("/api/login/qr/status"); code != 501 {
+		t.Fatalf("未注入引擎的 status 应 501，实际 %d: %s", code, body)
+	}
+	if _, body := h.get("/api/status"); strings.Contains(body, `"mina"`) {
+		t.Fatalf("未注入引擎时 status 不应带 mina 字段: %s", body)
+	}
+}
+
+// 注入桩：start 返回二维码字段；status 按序列 waiting→done；mina 字段
+// 随 Session() 从 none 翻转为 ok（UI 卡片显示/隐藏依据）。
+func TestQREndpointsFlow(t *testing.T) {
+	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
+	qr := &stubQR{
+		start: &mina.QRStart{QRImage: "data:image/png;base64,AAAA", LoginURL: "https://account.xiaomi.com/qr", ExpiresInSec: 180},
+		states: []mina.QRStatus{
+			{State: mina.QRWaiting},
+			{State: mina.QRDone},
+		},
+	}
+	h.srv.SetQRLogin(qr)
+
+	// 1) start：QRImage/LoginURL/ExpiresInSec 原样透出
+	code, body := h.post("/api/login/qr/start", "")
+	if code != 200 {
+		t.Fatalf("start 应 200，实际 %d: %s", code, body)
+	}
+	var started struct {
+		QRImage      string `json:"qrImage"`
+		LoginURL     string `json:"loginUrl"`
+		ExpiresInSec int    `json:"expiresInSec"`
+	}
+	if err := json.Unmarshal([]byte(body), &started); err != nil {
+		t.Fatalf("start 响应解析失败: %v (%s)", err, body)
+	}
+	if started.QRImage != qr.start.QRImage || started.LoginURL != qr.start.LoginURL || started.ExpiresInSec != 180 {
+		t.Fatalf("start 字段透传不符: %+v", started)
+	}
+
+	// 2) 未登录 → status.mina = none
+	if _, body := h.get("/api/status"); !strings.Contains(body, `"mina":"none"`) {
+		t.Fatalf("无会话时 status.mina 应为 none: %s", body)
+	}
+
+	// 3) 轮询：第一次 waiting，第二次 done（长轮询在桩里立即返回）
+	for i, want := range []string{"waiting", "done"} {
+		code, body := h.get("/api/login/qr/status")
+		if code != 200 || !strings.Contains(body, `"state":"`+want+`"`) {
+			t.Fatalf("第 %d 次轮询应 %s，实际 %d: %s", i+1, want, code, body)
+		}
+	}
+
+	// 4) 模拟扫码成功（引擎换 token 落盘后 Session() 非空）→ mina = ok
+	qr.mu.Lock()
+	qr.session = &mina.Session{UserID: "123"}
+	qr.mu.Unlock()
+	if _, body := h.get("/api/status"); !strings.Contains(body, `"mina":"ok"`) {
+		t.Fatalf("有会话后 status.mina 应为 ok: %s", body)
+	}
+}
+
+// failed 状态必须透出 error 字段（前端展示失败原因）。
+func TestQRPollFailedSurfacesError(t *testing.T) {
+	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
+	h.srv.SetQRLogin(&stubQR{states: []mina.QRStatus{{State: mina.QRFailed, Error: "登录已取消"}}})
+	_, body := h.get("/api/login/qr/status")
+	if !strings.Contains(body, `"state":"failed"`) || !strings.Contains(body, "登录已取消") {
+		t.Fatalf("failed 应透出 error，实际: %s", body)
 	}
 }

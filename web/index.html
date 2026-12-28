@@ -81,6 +81,23 @@
   .tag.local { color: var(--ok); }
   .tag.online { color: var(--accent2); }
   .empty-note { color: var(--dim); font-size: 13px; text-align: center; padding: 18px 0; }
+  /* 扫码登录 */
+  .login-card { text-align: center; }
+  .login-card .lc-title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+  .login-card .lc-sub { color: var(--dim); font-size: 13px; margin-bottom: 12px; }
+  .lc-btn {
+    border: none; border-radius: 12px; background: var(--accent); color: #fff;
+    padding: 10px 22px; font-size: 15px; cursor: pointer;
+  }
+  .lc-btn:active { opacity: .8; }
+  .lc-btn[disabled] { opacity: .5; cursor: default; }
+  .lc-qr { width: 200px; height: 200px; margin: 8px auto; display: block; background: #fff; border-radius: 10px; padding: 8px; }
+  .lc-qr-text {
+    background: var(--card2); border-radius: 10px; padding: 12px; margin: 8px 0;
+    font-size: 12px; color: var(--accent2); word-break: break-all;
+  }
+  .lc-status { font-size: 13px; color: var(--warn); min-height: 20px; margin-top: 8px; word-break: break-all; }
+  .lc-status.ok { color: var(--ok); }
   .toast {
     position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%);
     background: #000c; color: #fff; padding: 9px 18px; border-radius: 20px;
@@ -135,6 +152,18 @@
     <div class="list-title">播放队列</div>
     <div id="queue"><div class="empty-note">队列为空</div></div>
   </section>
+
+  <!-- 小米扫码登录（mina==="none" 时自动显示） -->
+  <section class="card login-card" id="loginCard" style="display:none">
+    <div class="lc-title">未登录小米账号</div>
+    <div class="lc-sub">点播与语音触发都需要登录态；用<b>米家 App</b> 扫码即可</div>
+    <button class="lc-btn" id="btnQRStart">📷 扫码登录</button>
+    <img class="lc-qr" id="qrImg" alt="登录二维码" style="display:none">
+    <div class="lc-qr-text" id="qrUrlText" style="display:none"></div>
+    <div class="lc-status" id="lcStatus"></div>
+    <div class="hint">登录成功后建议重启服务，语音触发才会绑定音箱（设备在启动时发现）</div>
+  </section>
+
 </div>
 <div class="toast" id="toast"></div>
 
@@ -143,6 +172,7 @@
 const $ = id => document.getElementById(id);
 let playNow = true;          // 搜索结果点击行为：true=立即播放（打断），false=排队
 let lastStatus = null;
+let qrLoop = false;          // 扫码登录状态轮询循环开关（顶部声明：renderStatus 会在初始 poll() 引用它）
 let toastTimer = null;
 
 function toast(msg) {
@@ -173,6 +203,9 @@ function renderStatus(s) {
   $("volNum").textContent = s.volume;
   $("errBanner").style.display = s.lastErr ? "block" : "none";
   if (s.lastErr) $("errBanner").textContent = "⚠ " + s.lastErr;
+  // 未登录 → 显示扫码登录卡片；登录成功后自动隐藏
+  $("loginCard").style.display = s.mina === "none" ? "block" : "none";
+  if (s.mina === "ok" && qrLoop) stopQRPoll(true);
 
   const q = $("queue");
   if (!s.queue || !s.queue.length) {
@@ -258,6 +291,74 @@ async function playResult(t) {
     toast(playNow ? "▶ " + t.title : "已加入队列：" + t.title);
     poll();
   } catch (e) { toast("播放失败：" + e.message); }
+}
+
+/* ---------- 小米扫码登录 ---------- */
+$("btnQRStart").onclick = startQRLogin;
+
+async function startQRLogin() {
+  const btn = $("btnQRStart"), st = $("lcStatus");
+  btn.disabled = true;
+  st.textContent = "获取二维码…";
+  try {
+    const qr = await api("/api/login/qr/start", { method: "POST" });
+    if (qr.qrImage) {                     // 服务端直接给了图片（data URL）
+      $("qrImg").src = qr.qrImage;
+      $("qrImg").style.display = "block";
+      $("qrUrlText").style.display = "none";
+    } else {                              // 只有链接：手动打开米家 App 内登录
+      $("qrImg").style.display = "none";
+      const ut = $("qrUrlText");
+      ut.style.display = "block";
+      ut.textContent = "手机浏览器打开此链接登录：" + qr.loginUrl;
+    }
+    st.textContent = "等待扫码…（米家 App → 扫一扫）";
+    runQRPoll();
+  } catch (e) {
+    st.textContent = "获取二维码失败：" + e.message + "（可重试）";
+    btn.disabled = false;
+  }
+}
+
+// 顺序长轮询 /api/login/qr/status：done → 刷新状态；expired → 自动换新码；
+// failed → 显示错误并恢复按钮。同一时刻只有一条轮询循环（qrLoop 闸）。
+async function runQRPoll() {
+  if (qrLoop) return;
+  qrLoop = true;
+  try {
+    while (qrLoop) {
+      const r = await api("/api/login/qr/status");
+      if (r.state === "done") {
+        stopQRPoll(true);
+        toast("✅ 小米账号登录成功");
+        $("btnQRStart").disabled = false;
+        $("lcStatus").textContent = "已登录";
+        $("lcStatus").className = "lc-status ok";
+        poll();
+        return;
+      }
+      if (r.state === "expired") { stopQRPoll(false); await startQRLogin(); return; }
+      if (r.state === "failed") {
+        stopQRPoll(false);
+        $("lcStatus").textContent = "登录失败：" + (r.error || "未知错误") + "（可重试）";
+        $("btnQRStart").disabled = false;
+        return;
+      }
+      // waiting：继续下一次长轮询
+    }
+  } catch (e) {
+    if (qrLoop) {
+      stopQRPoll(false);
+      $("lcStatus").textContent = "轮询出错：" + e.message + "（可重试）";
+      $("btnQRStart").disabled = false;
+    }
+  }
+}
+function stopQRPoll(done) {
+  qrLoop = false;
+  if (!done) return;
+  $("qrImg").style.display = "none";
+  $("qrUrlText").style.display = "none";
 }
 </script>
 </body>

@@ -43,9 +43,7 @@ func main() {
 	}
 	log.Printf("xiaoai-music starting on :%d (public base %s)", cfg.Port, cfg.PublicBase)
 	if cfg.MinaUsername == "" || cfg.MinaPassword == "" {
-		// 纯扫码场景的 QR 登录端点是 v2 范围：当前版本只能靠已有的
-		// mina-session.json 会话；失效后需要重新生成会话文件。
-		log.Printf("提示: 未配置 XM_MINA_USERNAME/XM_MINA_PASSWORD，扫码登录端点为 v2 范围，本次运行依赖已有会话文件")
+		log.Printf("提示: 未配置 XM_MINA_USERNAME/XM_MINA_PASSWORD，可在 Web UI 用扫码登录（米家 App 扫码）")
 	}
 
 	// 1) 本地曲库。
@@ -116,7 +114,10 @@ func main() {
 	// 8) HTTP 服务：/api/*、/audio/、/health 走 server.Handler()；
 	// 其余 GET 路径回落到 go:embed 的单页 Web UI（Task 17）。
 	addr := ":" + strconv.Itoa(cfg.Port)
-	api := server.New(ctl, lib, arb).Handler()
+	apiSrv := server.New(ctl, lib, arb)
+	// 扫码登录端点：*mina.Engine 实现 server.QRLogin 接口（Task 19+）。
+	apiSrv.SetQRLogin(engine)
+	api := apiSrv.Handler()
 	uiRoot, err := fs.Sub(webFS, "web")
 	if err != nil {
 		log.Fatalf("embed web: %v", err)

@@ -21,6 +21,9 @@ type Server struct {
 	ctl *Controller
 	lib *library.Library
 	arb *arbiter.Arbiter
+
+	qr     QRLogin            // 扫码登录实现（*mina.Engine），可为 nil
+	qrPoll qrPollSingleFlight // PollQRLogin 单飞闸（30s 长轮询防堆叠）
 }
 
 // New 构造 HTTP 服务。
@@ -38,6 +41,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/volume", s.handleVolume)
 	mux.HandleFunc("POST /api/library/rescan", s.handleRescan)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("POST /api/login/qr/start", s.handleQRStart)
+	mux.HandleFunc("GET /api/login/qr/status", s.handleQRPoll)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.Handle("GET /audio/", s.lib.AudioHandler())
 	mux.HandleFunc("GET /health", handleHealth)
@@ -121,6 +126,7 @@ type statusResp struct {
 	Current *trackBrief  `json:"current"`
 	Queue   []trackBrief `json:"queue"`
 	LastErr string       `json:"lastErr,omitempty"`
+	Mina    string       `json:"mina,omitempty"` // ok=已登录 none=未登录（扫码 UI）
 }
 
 // trackBrief 是 Item 的对外摘要。
@@ -154,6 +160,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	if snap.LastErr != nil {
 		resp.LastErr = snap.LastErr.Error()
 	}
+	resp.Mina = s.minaState()
 	writeJSON(w, http.StatusOK, resp)
 }
 
