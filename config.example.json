@@ -1,0 +1,13 @@
+{
+  "_comment": "Copy to a .env file or export as XM_* environment variables. NEVER commit real credentials or session files.",
+  "XM_PORT": 58093,
+  "XM_PUBLIC_BASE": "http://192.168.3.18:58093",
+  "XM_MUSIC_DIR": "./data/music",
+  "XM_DATA_DIR": "./data/jukebox",
+  "XM_DEVICE_UUID": "",
+  "XM_VOLUME": 15,
+  "XM_VOICE_POLL_SECONDS": 3,
+  "XM_STATUS_POLL_SECONDS": 10,
+  "XM_MINA_USERNAME": "",
+  "XM_MINA_PASSWORD": ""
+}
