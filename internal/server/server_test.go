@@ -50,6 +50,20 @@ func (s *stubSpeaker) Status() (*mina.PlayStatus, error) {
 	return &st, nil
 }
 
+// opCount 返回已记录操作数（锁内读：arbiter goroutine 并发 append 中）。
+func (s *stubSpeaker) opCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.ops)
+}
+
+// setPlayErr 锁内改写推流错误（PlayURL 可能正被 arbiter goroutine 并发读）。
+func (s *stubSpeaker) setPlayErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.playErr = err
+}
+
 func (s *stubSpeaker) SetVolume(v int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -135,6 +149,7 @@ type harness struct {
 	t   *testing.T
 	sp  *stubSpeaker
 	net *stubNet
+	lib *library.Library
 	fc  *source.FailCache
 	ctl *Controller
 	ts  *httptest.Server
@@ -171,7 +186,7 @@ func newHarness(t *testing.T, net *stubNet, vol int) *harness {
 	t.Cleanup(ctl.Close)
 	ts := httptest.NewServer(New(ctl, lib, arb).Handler())
 	t.Cleanup(ts.Close)
-	return &harness{t: t, sp: sp, net: net, fc: fc, ctl: ctl, ts: ts, arb: arb, tmp: tmp}
+	return &harness{t: t, sp: sp, net: net, lib: lib, fc: fc, ctl: ctl, ts: ts, arb: arb, tmp: tmp}
 }
 
 // post 向测试服务器发 JSON POST 并返回响应。
@@ -321,7 +336,7 @@ func TestControlEndpoints(t *testing.T) {
 		t.Fatal("resume 应 200")
 	}
 	waitOps(t, func() bool {
-		return h.sp.hasOp("play:", "http://pub.example:1/audio/"+urlPathEscape("晴天.mp3")) && len(h.sp.ops) >= 3
+		return h.sp.hasOp("play:", "http://pub.example:1/audio/"+urlPathEscape("晴天.mp3")) && h.sp.opCount() >= 3
 	}, "resume 应重推流")
 
 	if code, _ := h.post("/api/skip", `{}`); code != 200 {
@@ -333,7 +348,7 @@ func TestControlEndpoints(t *testing.T) {
 // status 透出 lastErr：推流失败可见。
 func TestStatusLastErr(t *testing.T) {
 	h := newHarness(t, nil, 15)
-	h.sp.playErr = errors.New("音箱拒绝")
+	h.sp.setPlayErr(errors.New("音箱拒绝"))
 	code, body := h.post("/api/play", `{"query":"晴天","now":true}`)
 	if code != 200 {
 		t.Fatalf("推流失败不回滚 HTTP 结果（已交给 arbiter）: %d %s", code, body)
@@ -342,7 +357,49 @@ func TestStatusLastErr(t *testing.T) {
 		_, b := h.get("/api/status")
 		return contains(b, `"lastErr":"`)
 	}, "status 应透出 lastErr")
-	h.sp.playErr = nil
+	h.sp.setPlayErr(nil)
+}
+
+// trackId 点播：精确命中本地曲目推流；未知 ID 404。
+func TestPlayByTrackID(t *testing.T) {
+	h := newHarness(t, nil, 15)
+	var id string
+	for _, tr := range h.lib.Tracks() {
+		if strings.HasSuffix(tr.Path, "晴天.mp3") {
+			id = tr.ID
+			break
+		}
+	}
+	if id == "" {
+		t.Fatal("曲库中未找到晴天.mp3")
+	}
+	body := fmt.Sprintf(`{"trackId":%q,"now":true}`, id)
+	if code, _ := h.post("/api/play", body); code != 200 {
+		t.Fatal("trackId 点播应 200")
+	}
+	waitOps(t, func() bool {
+		return h.sp.hasOp("play:", "http://pub.example:1/audio/"+urlPathEscape("晴天.mp3"))
+	}, "trackId 应精确推流本地曲目")
+	if code, _ := h.post("/api/play", `{"trackId":"no-such","now":true}`); code != 404 {
+		t.Fatal("未知 trackId 应 404")
+	}
+}
+
+// 回归（2026-12-28）：Close 在未 Start 时不得永久阻塞 <-c.done。
+func TestControllerCloseBeforeStart(t *testing.T) {
+	h := newHarness(t, nil, 15)
+	ctl := NewController(h.arb, nil, 15, nil) // 故意不 Start（nil resolver 安全：Close 路径不触 Play）
+	done := make(chan struct{})
+	go func() { ctl.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() 在未 Start 时永久阻塞")
+	}
+	// Start 后再 Close 的常规路径不受影响。
+	ctl = NewController(h.arb, nil, 15, nil)
+	ctl.Start()
+	ctl.Close()
 }
 
 // rescan 端点 + 校验响应。

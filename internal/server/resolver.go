@@ -59,6 +59,21 @@ func (r *Resolver) Resolve(ctx context.Context, query string) (arbiter.Item, err
 	return r.resolveOnline(ctx, query)
 }
 
+// ResolveByID 按 trackID 精确解析本地曲库曲目（HTTP trackId 点播路径）。
+// 只扫本地不触网；未命中返回 ErrNoPlayableSource（HTTP 映射 404）。
+func (r *Resolver) ResolveByID(id string) (arbiter.Item, error) {
+	for _, t := range r.lib.Tracks() {
+		if t.ID == id {
+			name := filepath.Base(t.Path)
+			return arbiter.Item{
+				Track: t,
+				URL:   r.publicBase + "/audio/" + url.PathEscape(name),
+			}, nil
+		}
+	}
+	return arbiter.Item{}, ErrNoPlayableSource
+}
+
 // resolveLocal 本地优先：命中返回 true。本地 URL = PublicBase + /audio/
 // + PathEscape(文件名)——音箱经 HTTP Range 拉流，文件名可能含空格/中文，
 // 必须转义（AudioHandler 收到的是解码后的纯文件名，正好还原）。

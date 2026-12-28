@@ -39,11 +39,10 @@ type Controller struct {
 	ch     chan voice.Command
 	done   chan struct{}
 
-	startOnce sync.Once
-	closeOnce sync.Once
-
-	mu     sync.Mutex // 保护 volume（HTTP 读取 + worker 写入）
-	volume int        // 当前统一音量（0-100）
+	mu      sync.Mutex // 保护 volume/started/stopped（HTTP 读取 + worker 写入）
+	started bool       // Start 已执行（loop 在跑）
+	stopped bool       // Close 已执行（幂等标记）
+	volume  int        // 当前统一音量（0-100）
 }
 
 // NewController 构造控制器。initialVolume 对齐 cfg.Volume；调用方须
@@ -71,14 +70,35 @@ func NewController(arb *arbiter.Arbiter, res *Resolver, initialVolume int, logge
 	}
 }
 
-// Start 启动指令 worker（幂等）。
+// Start 启动指令 worker（幂等；Close 后不可复活）。
 func (c *Controller) Start() {
-	c.startOnce.Do(func() { go c.loop() })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.started || c.stopped {
+		return
+	}
+	c.started = true
+	go c.loop()
 }
 
-// Close 停止 worker 并等待退出（不泄漏）；未 Start 时安全返回。
+// Close 停止 worker 并等待退出（幂等、并发安全）。未 Start 时 loop 不会
+// 运行、done 无人关闭，必须在这里直接 close(done)，否则永久阻塞
+// （与 voice poller 的 Close-before-Start 同款问题，2026-12-28 修复）。
 func (c *Controller) Close() {
-	c.closeOnce.Do(func() { close(c.stopCh) })
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		<-c.done // 已 Close 过：等既有收尾完成（幂等收敛）
+		return
+	}
+	c.stopped = true
+	if !c.started {
+		c.mu.Unlock()
+		close(c.done)
+		return
+	}
+	c.mu.Unlock()
+	close(c.stopCh)
 	<-c.done
 }
 
@@ -136,6 +156,21 @@ func (c *Controller) Play(ctx context.Context, query string, now bool) error {
 	return nil
 }
 
+// PlayTrackID 按 trackID 点播本地曲库曲目（HTTP/Web UI 用）。
+// trackId 只走本地精确匹配，不触发在线搜索。
+func (c *Controller) PlayTrackID(_ context.Context, id string, now bool) error {
+	it, err := c.res.ResolveByID(id)
+	if err != nil {
+		return err
+	}
+	if now {
+		c.arb.PlayNow(it)
+	} else {
+		c.arb.Enqueue(it)
+	}
+	return nil
+}
+
 // SetVolume 设定统一音量（夹紧 0-100）：立即作用于音箱，后续推流沿用。
 func (c *Controller) SetVolume(v int) error {
 	if v < 0 {
@@ -150,12 +185,20 @@ func (c *Controller) SetVolume(v int) error {
 	return nil
 }
 
-// AddVolume 在当前音量上增减 delta（夹紧 0-100）。
+// AddVolume 在当前音量上增减 delta（夹紧 0-100）。读改写同一把锁内完成，
+// 避免并发「音量调大」丢失更新。
 func (c *Controller) AddVolume(delta int) error {
 	c.mu.Lock()
 	v := c.volume + delta
+	if v < 0 {
+		v = 0
+	} else if v > 100 {
+		v = 100
+	}
+	c.volume = v
 	c.mu.Unlock()
-	return c.SetVolume(v)
+	c.arb.SetVolume(v)
+	return nil
 }
 
 // Volume 返回当前统一音量（进程视角；音箱侧实时值不做查询）。

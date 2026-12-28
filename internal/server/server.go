@@ -48,20 +48,25 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 // playReq 是 POST /api/play 的请求体。
 type playReq struct {
-	Query string `json:"query"`
-	Now   bool   `json:"now"` // true=打断替换（PlayNow）；false=追加队列（Enqueue）
+	Query   string `json:"query"`   // 自然语言 query（本地优先 + 在线兜底）
+	TrackID string `json:"trackId"` // 本地曲库 trackID（Web UI 点播，只走本地）
+	Now     bool   `json:"now"`     // true=打断替换（PlayNow）；false=追加队列（Enqueue）
 }
 
-// handlePlay 统一入口：query 先走 Resolver（本地优先，在线兜底），
-// 再按 now 分流到 PlayNow/Enqueue。
+// playBodyLimit 是 /api/play 请求体上限：合法请求只有几十字节，防止恶意大包。
+const playBodyLimit = 64 << 10
+
+// handlePlay 统一入口：trackId 优先精确点播本地曲目；否则 query 先走
+// Resolver（本地优先，在线兜底），再按 now 分流到 PlayNow/Enqueue。
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, playBodyLimit)
 	var req playReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	if req.Query == "" {
-		writeErr(w, http.StatusBadRequest, "query 不能为空")
+	if req.Query == "" && req.TrackID == "" {
+		writeErr(w, http.StatusBadRequest, "query 或 trackId 必填其一")
 		return
 	}
 	// Resolve 涉在线搜索+取链，给硬超时防请求悬挂。
@@ -70,7 +75,13 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	// （HTTP 请求自带客户端超时，这里再兜一层。）
 	cctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	if err := s.ctl.Play(cctx, req.Query, req.Now); err != nil {
+	var err error
+	if req.TrackID != "" { // 两者都给时 trackId 优先（精确匹配语义更强）
+		err = s.ctl.PlayTrackID(cctx, req.TrackID, req.Now)
+	} else {
+		err = s.ctl.Play(cctx, req.Query, req.Now)
+	}
+	if err != nil {
 		if errors.Is(err, ErrNoPlayableSource) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
