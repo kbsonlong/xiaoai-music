@@ -122,12 +122,15 @@ func main() {
 		log.Fatalf("embed web: %v", err)
 	}
 	mux := http.NewServeMux()
+	// 注意：全部 method-less。若这里用 "GET /api/"，POST /api/play 会被
+	// 更宽的 "GET /"（回落 FileServer）截走；而 method-less 的 "/api/" 与
+	// "GET /" 会因模式冲突 panic。路径特异性优先级保证 /api 等优先命中。
 	mux.Handle("/api/", api)
 	mux.Handle("/audio/", api)
 	mux.Handle("/health", api)
-	mux.Handle("GET /", http.FileServer(http.FS(uiRoot)))
+	mux.Handle("/", http.FileServer(http.FS(uiRoot)))
 	srv := &http.Server{Addr: addr, Handler: mux}
-	log.Printf("Web UI: http://%s:%d/", publicHost(cfg.PublicBase), cfg.Port)
+	log.Printf("Web UI: %s/", cfg.PublicBase)
 
 	// 9) 优雅退出：信号先停接收新请求，再按依赖顺序收尾后台 goroutine。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -137,7 +140,7 @@ func main() {
 			log.Fatalf("http: %v", err)
 		}
 	}()
-	log.Printf("服务就绪: http://%s:%d", publicHost(cfg.PublicBase), cfg.Port)
+	log.Printf("服务就绪: %s", cfg.PublicBase)
 
 	<-ctx.Done()
 	log.Printf("收到退出信号，开始收尾...")
@@ -150,20 +153,4 @@ func main() {
 	ctl.Close()
 	arb.Close()
 	log.Printf("已退出")
-}
-
-// publicHost 从 PublicBase 里取主机名，用于启动日志的可点击地址。
-func publicHost(publicBase string) string {
-	for i := 0; i < len(publicBase); i++ { // 手工跳过 "http://"/"https://" 前缀
-		if publicBase[i] == '/' && i > 0 && publicBase[i-1] == '/' {
-			s := publicBase[i+1:]
-			for j := 0; j < len(s); j++ {
-				if s[j] == '/' {
-					return s[:j]
-				}
-			}
-			return s
-		}
-	}
-	return publicBase
 }
