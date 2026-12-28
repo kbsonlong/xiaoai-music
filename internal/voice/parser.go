@@ -9,6 +9,7 @@ package voice
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -66,12 +67,22 @@ func NewParser() *Parser {
 	return &Parser{rules: defaultRules()}
 }
 
-// AddRule 追加一条规则：pattern 为正则（自动锚定首尾），action 为动作
-// 常量，group 为取 Arg 的捕获组序号（0=无参）。追加后立即生效。
+// AddRule 追加一条规则：pattern 为正则（自动锚定首尾为 ^(?:pattern)$，
+// 未锚定 pattern 不会做子串误匹配），action 为动作常量（不得为空），
+// group 为取 Arg 的捕获组序号（0=无参，需落在 [0, 捕获组数]）。
+// 追加后立即生效。
 func (p *Parser) AddRule(pattern, action string, group int) error {
-	re, err := regexp.Compile(pattern)
+	if action == "" {
+		return fmt.Errorf("voice: 追加规则 %q: action 不能为空", pattern)
+	}
+	// 自动锚定首尾：(?:…) 包住顶层 |，避免 `a|b` 锚定退化为只锚 a。
+	re, err := regexp.Compile(`^(?:` + pattern + `)$`)
 	if err != nil {
 		return fmt.Errorf("voice: 追加规则 %q: %w", pattern, err)
+	}
+	// group 越界校验：FindStringSubmatch 结果长度 = 捕获组数+1。
+	if group < 0 || group > re.NumSubexp() {
+		return fmt.Errorf("voice: 追加规则 %q: group %d 越界（捕获组数 %d）", pattern, group, re.NumSubexp())
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,7 +114,18 @@ func (p *Parser) Parse(query string) (Command, bool) {
 				case strings.Contains(q, "调小"):
 					return Command{Action: ActionVolumeDown}, true
 				case m[1] != "":
-					return Command{Action: ActionVolumeSet, Arg: m[1]}, true
+					// 音量责任边界：Parse 负责把数值夹紧到 0-100，
+					// 下游执行引擎可直接使用，无需再校验范围。
+					n, err := strconv.Atoi(m[1])
+					if err != nil {
+						continue
+					}
+					if n < 0 {
+						n = 0
+					} else if n > 100 {
+						n = 100
+					}
+					return Command{Action: ActionVolumeSet, Arg: strconv.Itoa(n)}, true
 				}
 				continue
 			}

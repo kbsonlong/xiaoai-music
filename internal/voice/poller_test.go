@@ -245,6 +245,62 @@ func TestPollerCloseNoLeak(t *testing.T) {
 	p.Close()
 }
 
+// TestPollerCloseBeforeStart：未 Start 就 Close 必须立即返回（回归：
+// done 原本只在 loop 里 defer close，未启动就 Close 会 <-p.done 永久阻塞）。
+func TestPollerCloseBeforeStart(t *testing.T) {
+	p := NewPoller(WithFetcher(&fakeFetcher{}))
+	done := make(chan struct{})
+	go func() {
+		p.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("未 Start 就 Close 应立即返回，实际阻塞")
+	}
+	// Close 后再 Start 也不得复活已关闭的轮询器（避免二次 close done）
+	p.Start()
+}
+
+// TestPollerNilHandler：未注入 Handler 时轮询正常运转不 panic
+// （goroutine panic 等于进程崩溃，必须有守卫/默认回调）。
+func TestPollerNilHandler(t *testing.T) {
+	f := &fakeFetcher{records: []Record{{Query: "播放歌曲晴天", Time: 1}}}
+	p := NewPoller(WithFetcher(f), WithInterval(10*time.Millisecond)) // 不传 WithHandler
+	p.Start()
+	time.Sleep(60 * time.Millisecond)
+	p.Close()
+	if f.callCount() == 0 {
+		t.Fatal("轮询应至少执行一次")
+	}
+}
+
+// TestDefaultHTTPClientHasTimeout：包级默认客户端必须自带超时（回归：
+// 曾回落到无超时的 http.DefaultClient，连接悬挂会卡死轮询 goroutine）。
+func TestDefaultHTTPClientHasTimeout(t *testing.T) {
+	if defaultHTTPClient.Timeout <= 0 {
+		t.Fatalf("默认 HTTP 客户端缺超时: %v", defaultHTTPClient.Timeout)
+	}
+}
+
+// TestFetchCustomClientTimeout：注入的短超时客户端在慢服务端应快速失败
+// （验证 HTTP 字段覆写路径真实生效）。
+func TestFetchCustomClientTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+	}))
+	defer srv.Close()
+	ep := &ConversationEndpoint{
+		BaseURL: srv.URL,
+		Cookie:  func() (string, error) { return "userId=1; serviceToken=S", nil },
+		HTTP:    &http.Client{Timeout: 30 * time.Millisecond},
+	}
+	if _, err := ep.Fetch(context.Background()); err == nil {
+		t.Fatal("慢响应应触发注入客户端的超时错误")
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

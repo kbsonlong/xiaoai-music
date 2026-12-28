@@ -51,6 +51,10 @@ type conversationResp struct {
 	} `json:"data"`
 }
 
+// defaultHTTPClient 是包级默认 HTTP 客户端：带 10s 超时，防止连接悬挂
+// 卡死轮询 goroutine。可经 ConversationEndpoint.HTTP 整体覆写。
+var defaultHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 // Fetch 拉取最近 10 条对话记录。
 func (e *ConversationEndpoint) Fetch(ctx context.Context) ([]Record, error) {
 	if e.Cookie == nil {
@@ -83,7 +87,7 @@ func (e *ConversationEndpoint) Fetch(ctx context.Context) ([]Record, error) {
 
 	client := e.HTTP
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient // 带超时的包级默认，避免 http.DefaultClient 无超时
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -127,16 +131,18 @@ type Poller struct {
 	fetch    Fetcher
 	interval time.Duration
 	handler  Handler
-	now      func() time.Time
 
 	mu        sync.Mutex
+	started   bool // loop 是否已启动（与 stopped 互斥保护，防 Start/Close 竞态双关 done）
+	stopped   bool
 	lastQuery string
 	lastTime  int64
 	fails     int
 
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
+	stop      chan struct{}
+	done      chan struct{}
+	startOnce sync.Once
+	closeOnce sync.Once
 }
 
 // PollerOption 定制 Poller（测试注入桩/小间隔）。
@@ -156,32 +162,54 @@ func WithHandler(h Handler) PollerOption { return func(p *Poller) { p.handler = 
 
 // NewPoller 构造轮询器（不启动）。默认间隔 3s（对齐
 // config.VoicePollInterval），线上需注入 ConversationEndpoint。
+// 未注入 Handler 时给 no-op 默认，避免 nil 回调 panic 崩掉进程。
 func NewPoller(opts ...PollerOption) *Poller {
 	p := &Poller{
 		parser:   NewParser(),
 		interval: 3 * time.Second,
-		now:      time.Now,
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
 	for _, o := range opts {
 		o(p)
 	}
+	if p.handler == nil {
+		p.handler = func(Command) {}
+	}
 	return p
 }
 
 // Start 启动轮询 goroutine；重复调用是 no-op。
+// 已 Close 的轮询器不得复活（done 已关闭，重启会二次 close）。
 func (p *Poller) Start() {
-	p.once.Do(func() { go p.loop() })
+	p.startOnce.Do(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.stopped {
+			return
+		}
+		p.started = true
+		go p.loop()
+	})
 }
 
 // Close 停止轮询并等待 goroutine 退出（不泄漏）；返回已关闭的 done。
+// 未 Start 的轮询器也安全：直接关闭 done，不阻塞（回归修复：
+// done 原本只在 loop 里 defer close，未启动就 Close 会永久阻塞）。
 func (p *Poller) Close() <-chan struct{} {
-	select {
-	case <-p.stop:
-	default:
-		close(p.stop)
-	}
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		started := p.started
+		if !p.stopped {
+			close(p.stop)
+			p.stopped = true
+		}
+		p.mu.Unlock()
+		if !started {
+			// 从未 Start：没有 loop 会关闭 done，这里代为关闭，避免 <-p.done 死锁
+			close(p.done)
+		}
+	})
 	<-p.done
 	return p.done
 }

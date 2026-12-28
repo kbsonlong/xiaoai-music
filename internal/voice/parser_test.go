@@ -28,6 +28,8 @@ func TestParse(t *testing.T) {
 		{name: "音量调小", query: "音量调小", want: Command{Action: ActionVolumeDown}, ok: true},
 		{name: "音量数字", query: "音量50", want: Command{Action: ActionVolumeSet, Arg: "50"}, ok: true},
 		{name: "音量数字_空格", query: "音量 30", want: Command{Action: ActionVolumeSet, Arg: "30"}, ok: true},
+		{name: "音量超上限_夹紧100", query: "音量150", want: Command{Action: ActionVolumeSet, Arg: "100"}, ok: true},
+		{name: "音量下限", query: "音量0", want: Command{Action: ActionVolumeSet, Arg: "0"}, ok: true},
 		{name: "非指令_普通对话", query: "今天天气怎么样", ok: false},
 		{name: "非指令_空串", query: "", ok: false},
 		{name: "非指令_问句", query: "现在几点了？", ok: false},
@@ -77,6 +79,44 @@ func TestAddRule(t *testing.T) {
 	// 非法正则报错
 	if err := p.AddRule(`([`, ActionPlay, 1); err == nil {
 		t.Fatal("非法正则应返回错误")
+	}
+}
+
+// TestAddRuleAnchoring：AddRule 自动锚定首尾（注释承诺），未锚定 pattern
+// 不得对长句做子串误匹配（回归：曾直接 Compile，`晴天|稻香` 会命中「随机晴天」）。
+func TestAddRuleAnchoring(t *testing.T) {
+	p := NewParser()
+	if err := p.AddRule(`晴天|稻香`, ActionPlay, 0); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	if _, ok := p.Parse("随机晴天一下"); ok {
+		t.Fatal("未锚定 pattern 不应子串误匹配长句")
+	}
+	if got, ok := p.Parse("晴天"); !ok || got != (Command{Action: ActionPlay}) {
+		t.Fatalf("整句应命中: got %+v ok=%v", got, ok)
+	}
+	// 顶层含 | 的 pattern 锚定后仍按整体匹配
+	if _, ok := p.Parse("稻香一下"); ok {
+		t.Fatal("顶层 | 不应导致锚定失效")
+	}
+}
+
+// TestAddRuleValidation：group 越界与 action 为空必须返回 error
+// （0=无参；group 需落在 [0, 捕获组数]；action 空规则无法执行）。
+func TestAddRuleValidation(t *testing.T) {
+	p := NewParser()
+	if err := p.AddRule(`测试\d+`, ActionSkip, -1); err == nil {
+		t.Fatal("group 为负应返回错误")
+	}
+	if err := p.AddRule(`测试(\d+)`, ActionSkip, 2); err == nil {
+		t.Fatal("group 超出捕获组数应返回错误")
+	}
+	if err := p.AddRule(`测试`, "", 0); err == nil {
+		t.Fatal("action 为空应返回错误")
+	}
+	// 合法边界：group 恰等于捕获组数
+	if err := p.AddRule(`测试(\d+)`, ActionSkip, 1); err != nil {
+		t.Fatalf("group=1 应合法: %v", err)
 	}
 }
 
