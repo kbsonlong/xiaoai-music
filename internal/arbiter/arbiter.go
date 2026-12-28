@@ -29,6 +29,11 @@ type PlayStatus = mina.PlayStatus
 
 // Speaker 是 arbiter 对音箱控制权的最小接口。*mina.Engine 天然满足；
 // 测试注入假实现。
+//
+// 实现契约：所有方法必须自带超时/非阻塞（底层 ubus/HTTP 调用须设截止
+// 时间）。arbiter 以单 goroutine 串行执行全部 Speaker I/O，任何一个
+// 方法无限期阻塞都会停摆仲裁器——轮询、指令全部失效，且 Close 会
+// 永久挂起在退出等待上。
 type Speaker interface {
 	PlayURL(streamURL string) error
 	Status() (*PlayStatus, error)
@@ -51,6 +56,9 @@ type Snapshot struct {
 	Queue []Item
 	// Playing 表示我们推的流正在音箱上播放。
 	Playing bool
+	// LastErr 是最近一次推流（startItem）失败的原因：推流成功后清空，
+	// 供外部观测「为什么没声音」。无失败记录时为 nil。
+	LastErr error
 }
 
 const defaultPollInterval = 10 * time.Second
@@ -72,6 +80,7 @@ type Arbiter struct {
 	pendingSkip bool  // Skip 待执行
 	pendingStop bool  // Stop 待执行
 	pendingAuto bool  // Enqueue 空闲补播待执行（与显式指令同轮消化，避免竞态）
+	lastErr     error // 最近一次推流失败原因；成功推流后清空（可观测性）
 
 	notify    chan struct{} // 指令到来信号（缓冲 1，合并连发）
 	stopCh    chan struct{} // Close 信号
@@ -155,11 +164,11 @@ func (a *Arbiter) Stop() {
 	a.nudge()
 }
 
-// Snapshot 返回当前曲 + 队列 + playing 的只读快照。
+// Snapshot 返回当前曲 + 队列 + playing + 最近推流错误的只读快照。
 func (a *Arbiter) Snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s := Snapshot{Playing: a.playing}
+	s := Snapshot{Playing: a.playing, LastErr: a.lastErr}
 	if a.current != nil {
 		c := *a.current
 		s.Current = &c
@@ -282,6 +291,11 @@ func (a *Arbiter) startItem(it Item) error {
 	a.mu.Lock()
 	a.current = &it
 	a.playing = err == nil
+	if err != nil {
+		a.lastErr = err // 失败留痕，供 Snapshot 观测；推流成功即清空
+	} else {
+		a.lastErr = nil
+	}
 	a.lastStart = time.Now()
 	a.mu.Unlock()
 	return err
