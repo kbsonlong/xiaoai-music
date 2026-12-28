@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/kbsonlong/xiaoai-music/internal/arbiter"
@@ -36,6 +37,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/skip", s.simple(func() { s.ctl.arb.Skip() }))
 	mux.HandleFunc("POST /api/library/rescan", s.handleRescan)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.Handle("GET /audio/", s.lib.AudioHandler())
 	mux.HandleFunc("GET /health", handleHealth)
 	return mux
@@ -152,6 +154,30 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		resp.LastErr = snap.LastErr.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleSearch 处理 GET /api/search?q=...：本地+在线候选列表（Web UI
+// 搜索框用）。只列表不解析取链；在线源故障时静默降级为仅本地结果。
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeErr(w, http.StatusBadRequest, "q 不能为空")
+		return
+	}
+	// 复用解析超时：在线搜索是唯一可能慢的路径。
+	ctx, cancel := context.WithTimeout(r.Context(), resolveTimeout)
+	defer cancel()
+	tracks := s.ctl.res.Search(ctx, q)
+	out := make([]trackBrief, 0, len(tracks))
+	for _, t := range tracks {
+		out = append(out, trackBrief{
+			ID:     t.ID,
+			Title:  t.Title,
+			Artist: t.Artist,
+			Source: t.Source,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out})
 }
 
 // writeJSON 统一 JSON 成功响应。

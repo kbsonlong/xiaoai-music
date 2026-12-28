@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -460,3 +461,40 @@ func TestVoiceDispatchEndToEnd(t *testing.T) {
 func urlPathEscape(s string) string { return url.PathEscape(s) }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// /api/search：本地+在线候选合并（Task 17 Web UI 搜索框用），
+// 本地命中在前、在线在后；空 q → 400。
+func TestSearchEndpoint(t *testing.T) {
+	h := newHarness(t, &stubNet{
+		tracks: []model.Track{
+			{ID: "9", Title: "晴天 Live", Artist: "在线歌手", Source: "netease"},
+		},
+		surl: map[string]int{},
+	}, 15)
+
+	code, body := h.get("/api/search?q=" + urlPathEscape("晴天"))
+	if code != 200 {
+		t.Fatalf("GET /api/search 应 200，实际 %d: %s", code, body)
+	}
+	var got struct {
+		Results []trackBrief `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("响应应合法 JSON: %v", err)
+	}
+	if len(got.Results) < 2 {
+		t.Fatalf("应含本地+在线至少 2 条候选: %s", body)
+	}
+	if got.Results[0].Source != "local" || got.Results[0].Title != "晴天" {
+		t.Fatalf("本地命中应排最前: %+v", got.Results[0])
+	}
+	last := got.Results[len(got.Results)-1]
+	if last.Source != "netease" || last.ID != "9" {
+		t.Fatalf("在线候选应附后: %+v", last)
+	}
+
+	// 空 q → 400
+	if code, body := h.get("/api/search?q="); code != 400 || !contains(body, "error") {
+		t.Fatalf("空 q 应 400+error，实际 %d: %s", code, body)
+	}
+}

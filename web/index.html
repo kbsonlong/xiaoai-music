@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141419">
+<title>小爱点歌台</title>
+<style>
+  :root {
+    --bg: #141419; --card: #1e1e26; --card2: #26262f; --line: #33333f;
+    --text: #e8e8ee; --dim: #8a8a99; --accent: #ff6b3d; --accent2: #4da3ff;
+    --ok: #4caf7d; --warn: #e2b93b; --radius: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 16px 14px 40px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  header h1 { font-size: 20px; font-weight: 700; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dim); display: inline-block; margin-right: 6px; }
+  .dot.playing { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.paused { background: var(--warn); }
+  .state { font-size: 13px; color: var(--dim); }
+  .banner {
+    background: #3a2a1e; border: 1px solid #5a4030; color: #ffb37a;
+    border-radius: var(--radius); padding: 10px 14px; font-size: 13px;
+    margin-bottom: 12px; word-break: break-all; display: none;
+  }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; margin-bottom: 14px; }
+  /* 正在播放 */
+  .np-title { font-size: 19px; font-weight: 700; margin-bottom: 2px; }
+  .np-artist { color: var(--dim); font-size: 14px; margin-bottom: 14px; }
+  .np-title.empty, .np-artist:empty { color: var(--dim); font-weight: 400; }
+  .controls { display: flex; align-items: center; justify-content: center; gap: 18px; }
+  .btn {
+    border: none; border-radius: 50%; cursor: pointer; color: var(--text);
+    background: var(--card2); display: flex; align-items: center; justify-content: center;
+    transition: transform .08s ease, background .15s;
+  }
+  .btn:active { transform: scale(.92); }
+  .btn-main { width: 68px; height: 68px; background: var(--accent); color: #fff; }
+  .btn-side { width: 52px; height: 52px; }
+  .btn-sm { width: 44px; height: 44px; border-radius: 12px; font-size: 18px; }
+  .vol { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 14px; }
+  .vol-num { min-width: 3ch; text-align: center; font-size: 17px; font-weight: 600; color: var(--accent2); }
+  /* 搜索 */
+  .search-row { display: flex; gap: 8px; }
+  .search-row input {
+    flex: 1; background: var(--card2); border: 1px solid var(--line); border-radius: 12px;
+    color: var(--text); padding: 12px 14px; font-size: 16px; outline: none; min-width: 0;
+  }
+  .search-row input:focus { border-color: var(--accent2); }
+  .search-row button {
+    border: none; border-radius: 12px; background: var(--accent2); color: #fff;
+    padding: 0 18px; font-size: 15px; cursor: pointer; white-space: nowrap;
+  }
+  .search-row button:active { opacity: .8; }
+  .hint { font-size: 12px; color: var(--dim); margin: 8px 2px 0; }
+  .mode { display: inline-flex; margin-top: 10px; background: var(--card2); border-radius: 10px; overflow: hidden; font-size: 13px; }
+  .mode span { padding: 6px 14px; cursor: pointer; color: var(--dim); }
+  .mode span.on { background: var(--accent); color: #fff; border-radius: 10px; }
+  /* 结果 & 队列 */
+  .list-title { font-size: 13px; color: var(--dim); margin: 14px 2px 8px; letter-spacing: .05em; }
+  .item {
+    display: flex; align-items: center; gap: 12px; padding: 11px 12px;
+    border-radius: 12px; cursor: pointer;
+  }
+  .item:active { background: var(--card2); }
+  .item + .item { margin-top: 2px; }
+  .item .ic { font-size: 20px; width: 26px; text-align: center; flex: none; }
+  .item .meta { flex: 1; min-width: 0; }
+  .item .t { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .a { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag {
+    flex: none; font-size: 11px; padding: 2px 8px; border-radius: 8px;
+    background: var(--card2); color: var(--dim);
+  }
+  .tag.local { color: var(--ok); }
+  .tag.online { color: var(--accent2); }
+  .empty-note { color: var(--dim); font-size: 13px; text-align: center; padding: 18px 0; }
+  .toast {
+    position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%);
+    background: #000c; color: #fff; padding: 9px 18px; border-radius: 20px;
+    font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .25s;
+    max-width: 86vw; text-align: center;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎵 小爱点歌台</h1>
+    <span class="state"><span class="dot" id="dot"></span><span id="stateTxt">待机</span></span>
+  </header>
+
+  <div class="banner" id="errBanner"></div>
+
+  <!-- 正在播放 + 控制 -->
+  <section class="card">
+    <div class="np-title empty" id="npTitle">还没有播放</div>
+    <div class="np-artist" id="npArtist"></div>
+    <div class="controls">
+      <button class="btn btn-side" id="btnPrevVol" title="音量减">🔉</button>
+      <button class="btn btn-main" id="btnPlay" title="播放/暂停">⏸</button>
+      <button class="btn btn-side" id="btnSkip" title="下一首">⏭</button>
+      <button class="btn btn-sm" id="btnAddVol" title="音量加">＋</button>
+    </div>
+    <div class="vol">
+      <button class="btn btn-sm" id="btnVolDown">−</button>
+      <span class="vol-num" id="volNum">--</span>
+      <button class="btn btn-sm" id="btnVolUp">＋</button>
+    </div>
+  </section>
+
+  <!-- 搜索 -->
+  <section class="card">
+    <div class="search-row">
+      <input id="q" type="search" placeholder="搜歌 / 歌手，回车或点搜索" enterkeyhint="search">
+      <button id="btnSearch">搜索</button>
+    </div>
+    <div class="mode">
+      <span class="on" data-now="1" id="modeNow">立即播放</span>
+      <span data-now="0" id="modeQueue">加入队列</span>
+    </div>
+    <div class="hint">本地命中优先直接推流；无本地结果时自动走在线源（≤3 候选防风控）</div>
+    <div id="results"></div>
+  </section>
+
+  <!-- 队列 -->
+  <section class="card">
+    <div class="list-title">播放队列</div>
+    <div id="queue"><div class="empty-note">队列为空</div></div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let playNow = true;          // 搜索结果点击行为：true=立即播放（打断），false=排队
+let lastStatus = null;
+let toastTimer = null;
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
+  return body;
+}
+
+/* ---------- 状态轮询 ---------- */
+function renderStatus(s) {
+  lastStatus = s;
+  const dot = $("dot"), txt = $("stateTxt");
+  dot.className = "dot " + (s.playing && !s.paused ? "playing" : (s.current ? "paused" : ""));
+  txt.textContent = s.playing && !s.paused ? "播放中" : (s.current ? "已暂停" : "待机");
+  const cur = s.current;
+  $("npTitle").textContent = cur ? cur.title : "还没有播放";
+  $("npTitle").classList.toggle("empty", !cur);
+  $("npArtist").textContent = cur ? (cur.artist || "") : "";
+  $("btnPlay").textContent = (s.current && !s.paused) ? "⏸" : "▶";
+  $("volNum").textContent = s.volume;
+  $("errBanner").style.display = s.lastErr ? "block" : "none";
+  if (s.lastErr) $("errBanner").textContent = "⚠ " + s.lastErr;
+
+  const q = $("queue");
+  if (!s.queue || !s.queue.length) {
+    q.innerHTML = '<div class="empty-note">队列为空</div>';
+  } else {
+    q.innerHTML = s.queue.map((t, i) =>
+      `<div class="item" data-idx="${i}"><div class="ic">${i + 1}</div>
+       <div class="meta"><div class="t">${esc(t.title)}</div>
+       <div class="a">${esc(t.artist || "")}</div></div></div>`).join("");
+  }
+}
+async function poll() {
+  try { renderStatus(await api("/api/status")); } catch (_) { /* 断网静默重试 */ }
+}
+setInterval(poll, 2000);
+poll();
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ---------- 控制 ---------- */
+$("btnPlay").onclick = async () => {
+  try {
+    await api(lastStatus && lastStatus.paused ? "/api/resume" : "/api/pause", { method: "POST" });
+    poll();
+  } catch (e) { toast(e.message); }
+};
+$("btnSkip").onclick = async () => {
+  try { await api("/api/skip", { method: "POST" }); poll(); }
+  catch (e) { toast(e.message); }
+};
+$("btnVolUp").onclick = $("btnAddVol").onclick = () => vol(10);
+$("btnVolDown").onclick = $("btnPrevVol").onclick = () => vol(-10);
+async function vol(d) {
+  try { await api("/api/volume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delta: d }) }); poll(); }
+  catch (e) { toast(e.message); }
+}
+
+/* ---------- 搜索与点播 ---------- */
+$("modeNow").onclick = () => setMode(true);
+$("modeQueue").onclick = () => setMode(false);
+function setMode(now) {
+  playNow = now;
+  $("modeNow").classList.toggle("on", now);
+  $("modeQueue").classList.toggle("on", !now);
+}
+
+let searchSeq = 0;
+async function doSearch() {
+  const kw = $("q").value.trim();
+  const box = $("results");
+  if (!kw) { box.innerHTML = ""; return; }
+  const seq = ++searchSeq;
+  box.innerHTML = '<div class="empty-note">搜索中…</div>';
+  try {
+    const { results } = await api("/api/search?q=" + encodeURIComponent(kw));
+    if (seq !== searchSeq) return; // 已有更新的搜索，丢弃旧结果
+    if (!results.length) { box.innerHTML = '<div class="empty-note">没有找到「' + esc(kw) + '」</div>'; return; }
+    box.innerHTML = '<div class="list-title">搜索结果（点击' + (playNow ? "立即播放" : "加入队列") + '）</div>' +
+      results.map((t, i) =>
+        `<div class="item" data-i="${i}"><div class="ic">${t.source === "local" ? "💾" : "☁️"}</div>
+         <div class="meta"><div class="t">${esc(t.title)}</div>
+         <div class="a">${esc(t.artist || "")}</div></div>
+         <span class="tag ${t.source}">${t.source === "local" ? "本地" : "在线"}</span></div>`).join("");
+    box.querySelectorAll(".item").forEach(el => {
+      el.onclick = () => playResult(results[+el.dataset.i]);
+    });
+  } catch (e) {
+    if (seq === searchSeq) box.innerHTML = `<div class="empty-note">${esc(e.message)}</div>`;
+  }
+}
+$("btnSearch").onclick = doSearch;
+$("q").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); doSearch(); } });
+
+async function playResult(t) {
+  const payload = t.source === "local"
+    ? { trackId: t.id, now: playNow }       // 本地：trackId 精确点播
+    : { query: (t.title + " " + (t.artist || "")).trim(), now: playNow }; // 在线：query 重新解析
+  try {
+    await api("/api/play", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    toast(playNow ? "▶ " + t.title : "已加入队列：" + t.title);
+    poll();
+  } catch (e) { toast("播放失败：" + e.message); }
+}
+</script>
+</body>
+</html>

@@ -19,6 +19,7 @@ import (
 
 	"github.com/kbsonlong/xiaoai-music/internal/arbiter"
 	"github.com/kbsonlong/xiaoai-music/internal/library"
+	"github.com/kbsonlong/xiaoai-music/internal/model"
 	"github.com/kbsonlong/xiaoai-music/internal/source"
 )
 
@@ -57,6 +58,20 @@ func (r *Resolver) Resolve(ctx context.Context, query string) (arbiter.Item, err
 		return it, nil
 	}
 	return r.resolveOnline(ctx, query)
+}
+
+// Search 为 Web UI 返回候选：本地命中在前，在线候选在后。
+// 只列表不取链、不写 FailCache（点播时才走 Resolve 解析）；
+// 在线搜索失败静默降级（UI 仍展示本地结果）。
+func (r *Resolver) Search(ctx context.Context, q string) []model.Track {
+	var out []model.Track
+	out = append(out, r.lib.Search(q)...)
+	if r.online != nil {
+		if ts, err := r.online.Search(ctx, q); err == nil {
+			out = append(out, ts...)
+		}
+	}
+	return out
 }
 
 // ResolveByID 按 trackID 精确解析本地曲库曲目（HTTP trackId 点播路径）。

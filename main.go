@@ -13,7 +13,9 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
+	"io/fs"
 	"log"
 	"net/http"
 	"os/signal"
@@ -30,6 +32,9 @@ import (
 	"github.com/kbsonlong/xiaoai-music/internal/source/netease"
 	"github.com/kbsonlong/xiaoai-music/internal/voice"
 )
+
+//go:embed web
+var webFS embed.FS
 
 func main() {
 	cfg, err := config.Load()
@@ -108,9 +113,21 @@ func main() {
 	)
 	poller.Start()
 
-	// 8) HTTP 服务（/api/*、/audio/、/health 都在 Handler() 里）。
+	// 8) HTTP 服务：/api/*、/audio/、/health 走 server.Handler()；
+	// 其余 GET 路径回落到 go:embed 的单页 Web UI（Task 17）。
 	addr := ":" + strconv.Itoa(cfg.Port)
-	srv := &http.Server{Addr: addr, Handler: server.New(ctl, lib, arb).Handler()}
+	api := server.New(ctl, lib, arb).Handler()
+	uiRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		log.Fatalf("embed web: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/api/", api)
+	mux.Handle("/audio/", api)
+	mux.Handle("/health", api)
+	mux.Handle("GET /", http.FileServer(http.FS(uiRoot)))
+	srv := &http.Server{Addr: addr, Handler: mux}
+	log.Printf("Web UI: http://%s:%d/", publicHost(cfg.PublicBase), cfg.Port)
 
 	// 9) 优雅退出：信号先停接收新请求，再按依赖顺序收尾后台 goroutine。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
