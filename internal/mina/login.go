@@ -323,6 +323,7 @@ type QRStart struct {
 type pendingQR struct {
 	loginURL  string
 	pollURL   string
+	cookie    string
 	expiresAt int64
 }
 
@@ -358,6 +359,7 @@ func (e *Engine) StartQRLogin() (*QRStart, error) {
 	if err != nil {
 		return nil, err
 	}
+	jar.Collect(resp.Header.Values("Set-Cookie"))
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
 	if intOf(j["code"]) != 0 {
@@ -375,7 +377,7 @@ func (e *Engine) StartQRLogin() (*QRStart, error) {
 		ttl = 120
 	}
 	e.mu.Lock()
-	e.pendingQR = &pendingQR{loginURL: loginURL, pollURL: pollURL, expiresAt: e.Now() + ttl*1000}
+	e.pendingQR = &pendingQR{loginURL: loginURL, pollURL: pollURL, cookie: jar.Header(), expiresAt: e.Now() + ttl*1000}
 	e.mu.Unlock()
 
 	// 拉官方二维码图转 data URL（server.js:4747-4767）
@@ -439,6 +441,9 @@ func (e *Engine) PollQRLogin() QRStatus {
 		return QRStatus{State: QRFailed, Error: err.Error()}
 	}
 	req.Header.Set("User-Agent", e.deviceUA())
+	if qr.cookie != "" {
+		req.Header.Set("Cookie", qr.cookie)
+	}
 	r, err := e.HTTP.Do(req)
 	if err != nil {
 		// 服务端把连接挂住或瞬时网络错误：仍算等待，下一轮继续
@@ -462,13 +467,25 @@ func (e *Engine) PollQRLogin() QRStatus {
 	if intOf(m["code"]) != 0 {
 		return QRStatus{State: QRFailed, Error: fmt.Sprintf("查询扫码状态失败：code=%v%s", m["code"], descSuffix(m))}
 	}
+	// Xiaomi has returned these fields both at the top level and inside
+	// data/result across account endpoints. Keep the poll tolerant of either
+	// shape, and of userId being encoded as a JSON number.
+	for _, key := range []string{"data", "result"} {
+		if nested, ok := m[key].(map[string]any); ok {
+			for field, value := range nested {
+				if _, exists := m[field]; !exists {
+					m[field] = value
+				}
+			}
+		}
+	}
 	passToken := str(m["passToken"])
-	userID := str(m["userId"])
+	userID := qrString(m["userId"])
 	if passToken == "" || userID == "" {
 		return QRStatus{State: QRWaiting}
 	}
 
-	cUserID := str(m["cUserId"])
+	cUserID := qrString(m["cUserId"])
 	e.mu.Lock()
 	e.pendingQR = nil
 	e.mu.Unlock()
@@ -485,6 +502,17 @@ func (e *Engine) PollQRLogin() QRStatus {
 		return QRStatus{State: QRFailed, Error: err.Error()}
 	}
 	return QRStatus{State: QRDone}
+}
+
+func qrString(v any) string {
+	switch value := v.(type) {
+	case string:
+		return value
+	case float64:
+		return fmt.Sprintf("%.0f", value)
+	default:
+		return ""
+	}
 }
 
 // RefreshWithPassToken 用长期 passToken 换新 serviceToken（比密码重登

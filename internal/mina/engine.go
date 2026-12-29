@@ -1,6 +1,7 @@
 package mina
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -300,10 +301,31 @@ func (d *Device) DisplayName() string {
 }
 
 type deviceListResp struct {
-	Code int `json:"code"`
-	Data struct {
+	Code int             `json:"code"`
+	Data json.RawMessage `json:"data"`
+}
+
+// devices 解码 Mina 返回的两种设备列表形态：旧接口将列表放在
+// data.result，新接口则直接将列表放在 data。
+func (r deviceListResp) devices() ([]Device, error) {
+	var devices []Device
+	data := bytes.TrimSpace(r.Data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		return devices, nil
+	}
+	if data[0] == '[' {
+		if err := json.Unmarshal(data, &devices); err != nil {
+			return nil, err
+		}
+		return devices, nil
+	}
+	var nested struct {
 		Devices []Device `json:"result"`
-	} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &nested); err != nil {
+		return nil, err
+	}
+	return nested.Devices, nil
 }
 
 // Devices 拉取账号下音箱列表；401 时清会话→ensureToken→重试一次
@@ -357,7 +379,11 @@ func (e *Engine) devicesOnce() ([]Device, error) {
 	if parsed.Code != 0 {
 		return nil, fmt.Errorf("mina: 设备列表失败 code=%d", parsed.Code)
 	}
-	return parsed.Data.Devices, nil
+	devices, err := parsed.devices()
+	if err != nil {
+		return nil, fmt.Errorf("mina: 解析设备列表: %w", err)
+	}
+	return devices, nil
 }
 
 // ensureDevice 选定目标音箱并缓存：config UUID 精确匹配（大小写不敏感）
