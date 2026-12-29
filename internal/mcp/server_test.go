@@ -102,7 +102,7 @@ func TestToolsList(t *testing.T) {
 	want := []string{
 		"music_status", "music_search", "music_play", "music_pause",
 		"music_resume", "music_skip", "music_volume", "music_devices",
-		"music_select_device", "music_rescan",
+		"music_select_device", "music_rescan", "music_tts",
 	}
 	if len(tools) != len(want) {
 		t.Fatalf("tool 数量 %d != %d", len(tools), len(want))
@@ -178,6 +178,7 @@ func TestToolParamErrors(t *testing.T) {
 		{"点播缺参", "music_play", `{}`},
 		{"音量缺参", "music_volume", `{}`},
 		{"选设备缺参", "music_select_device", `{"deviceId":""}`},
+		{"播报缺文本", "music_tts", `{"text":"  "}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

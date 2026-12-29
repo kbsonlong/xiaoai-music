@@ -116,6 +116,10 @@ func (e *ConversationEndpoint) Fetch(ctx context.Context) ([]Record, error) {
 
 type Handler func(Command)
 
+// AgentHook 消费 Parser 未识别的对话文本（Phase B：转发给 Hermes 大脑）。
+// 实现必须快速返回（内部自行异步），不得阻塞轮询 goroutine。
+type AgentHook func(Record)
+
 // RecordHandler 消费一条新对话记录。返回 true 时本条记录不会再被
 // Parser 当成常规点歌/控制指令执行（如古诗背诵期间避免误触发点歌）。
 type RecordHandler func(Record) (consumed bool)
@@ -144,6 +148,7 @@ type Poller struct {
 	interval time.Duration
 	handler  Handler
 	onRecord RecordHandler
+	agent    AgentHook
 
 	mu        sync.Mutex
 	started   bool // loop 是否已启动（与 stopped 互斥保护，防 Start/Close 竞态双关 done）
@@ -171,6 +176,13 @@ func WithParser(pr *Parser) PollerOption { return func(p *Poller) { p.parser = p
 // 继续作为常规音乐指令执行。处理函数必须快速返回，不能同步执行网络 I/O。
 func WithRecordHandler(h RecordHandler) PollerOption {
 	return func(p *Poller) { p.onRecord = h }
+}
+
+// WithAgentHook 注册未识别语音的回调：parser.Parse 未命中的新记录交给
+// 它（已识别的音乐指令不会触发）。处理函数必须快速返回，不能同步执行
+// 网络 I/O。
+func WithAgentHook(h AgentHook) PollerOption {
+	return func(p *Poller) { p.agent = h }
 }
 
 // WithInterval 覆写轮询间隔。
@@ -283,6 +295,8 @@ func (p *Poller) pollOnce() {
 		}
 		if cmd, ok := p.parser.Parse(r.Query); ok {
 			p.handler(cmd)
+		} else if p.agent != nil {
+			p.agent(r) // 未识别 → 转发 Agent 大脑（异步实现，快速返回）
 		}
 	}
 }

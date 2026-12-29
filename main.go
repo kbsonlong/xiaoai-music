@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kbsonlong/xiaoai-music/internal/agent"
 	"github.com/kbsonlong/xiaoai-music/internal/arbiter"
 	"github.com/kbsonlong/xiaoai-music/internal/config"
 	"github.com/kbsonlong/xiaoai-music/internal/library"
@@ -120,6 +121,7 @@ func main() {
 	apiSrv := server.New(ctl, lib, arb)
 	apiSrv.SetPoemTTS(server.NewMiPlayTTS(""))
 	token := server.MinaTokenProvider(engine)
+	agentHook := &agent.Hook{URL: cfg.AgentHookURL, Secret: cfg.AgentHookSecret}
 	poller := voice.NewPoller(
 		voice.WithInterval(cfg.VoicePollInterval),
 		voice.WithFetcher(&voice.ConversationEndpoint{
@@ -135,6 +137,10 @@ func main() {
 		}),
 		voice.WithHandler(ctl.Dispatch),
 		voice.WithRecordHandler(apiSrv.PoemRecordHandler),
+		voice.WithAgentHook(func(r voice.Record) {
+			// Phase B：Parser 未识别的语音交给 Hermes 大脑（异步、快速返回）。
+			agentHook.Notify(r.Query, cfg.DeviceUUID)
+		}),
 	)
 	poller.Start()
 

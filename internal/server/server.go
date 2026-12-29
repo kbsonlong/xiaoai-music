@@ -26,6 +26,7 @@ type Server struct {
 	qr     QRLogin            // 扫码登录实现（*mina.Engine），可为 nil
 	qrPoll qrPollSingleFlight // PollQRLogin 单飞闸（30s 长轮询防堆叠）
 	poem   *poemSessions
+	tts    PoemTTS // /api/tts 文本播报（与古诗课堂共用同一 miplay TTS）
 }
 
 // New 构造 HTTP 服务。
@@ -33,9 +34,10 @@ func New(ctl *Controller, lib *library.Library, arb *arbiter.Arbiter) *Server {
 	return &Server{ctl: ctl, lib: lib, arb: arb}
 }
 
-// SetPoemTTS 为古诗课堂设置小爱音箱播报器。
+// SetPoemTTS 为古诗课堂设置小爱音箱播报器；同一实例供 /api/tts 使用。
 func (s *Server) SetPoemTTS(tts PoemTTS) {
 	s.poem = newPoemSessions(tts)
+	s.tts = tts
 }
 
 // PoemRecordHandler 将新云端对话记录交给古诗课堂；未配置课堂时正常交给 Parser。
@@ -61,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/poem/session/start", s.handlePoemStart)
 	mux.HandleFunc("GET /api/poem/session", s.handlePoemSession)
 	mux.HandleFunc("POST /api/poem/session/stop", s.handlePoemStop)
+	mux.HandleFunc("POST /api/tts", s.handleTTS)
 	mux.Handle("GET /audio/", s.lib.AudioHandler())
 	mux.HandleFunc("GET /health", handleHealth)
 	return mux
@@ -115,6 +118,47 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "now": req.Now, "query": req.Query})
+}
+
+// ttsTimeout 是 /api/tts 单次播报上限（Agent 回复通常 <30s，留足余量）。
+const ttsTimeout = 120 * time.Second
+
+// ttsMaxText 限制 /api/tts 文本长度（rune 数）：短回复通道，超长走古诗课。
+const ttsMaxText = 200
+
+// ttsReq 是 POST /api/tts 的请求体。
+type ttsReq struct {
+	Text string `json:"text"`
+}
+
+// handleTTS 让音箱播报一段文本（Agent 大脑的语音反馈通道）。
+func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, playBodyLimit)
+	var req ttsReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	if req.Text == "" {
+		writeErr(w, http.StatusBadRequest, "text 必填")
+		return
+	}
+	if len([]rune(req.Text)) > ttsMaxText {
+		writeErr(w, http.StatusBadRequest, "text 超长（上限 200 字）")
+		return
+	}
+	if s.tts == nil {
+		writeErr(w, http.StatusServiceUnavailable, "未配置 TTS 服务")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), ttsTimeout)
+	defer cancel()
+	if err := s.tts.Speak(ctx, req.Text); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // simple 包装无参数指令端点（pause/resume/skip）。

@@ -112,6 +112,58 @@ func (f *fakeFetcher) callCount() int {
 	return f.calls
 }
 
+// TestPollerAgentHookOnlyOnUnmatched 校验 agent 钩子只收未识别记录，
+// 且已识别指令不触发、游标去重对 agent 同样生效。
+func TestPollerAgentHookOnlyOnUnmatched(t *testing.T) {
+	f := &fakeFetcher{records: []Record{ // 约定：最新在前
+		{Query: "小", Time: 2002},       // 未识别（碎片）→ agent（过滤责任在 Hook 侧）
+		{Query: "今天天气怎么样", Time: 2001}, // 未识别 → agent
+		{Query: "播放歌曲晴天", Time: 2000},  // 已识别 → handler
+	}}
+	var mu sync.Mutex
+	var dispatched []Command
+	var agentTexts []string
+	p := NewPoller(
+		WithFetcher(f),
+		WithInterval(10*time.Millisecond),
+		WithHandler(func(c Command) {
+			mu.Lock()
+			dispatched = append(dispatched, c)
+			mu.Unlock()
+		}),
+		WithAgentHook(func(r Record) {
+			mu.Lock()
+			agentTexts = append(agentTexts, r.Query)
+			mu.Unlock()
+		}),
+	)
+	p.Start()
+	defer p.Close()
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(dispatched) == 1 && len(agentTexts) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if dispatched[0] != (Command{Action: ActionPlay, Arg: "晴天"}) {
+		t.Fatalf("handler 触发不符: %+v", dispatched)
+	}
+	if agentTexts[0] != "今天天气怎么样" || agentTexts[1] != "小" {
+		t.Fatalf("agent 钩子触发不符: %+v", agentTexts)
+	}
+
+	// 重复旧记录（含未识别句）不得再次触发 agent。
+	f.mu.Lock()
+	f.records = []Record{{Query: "今天天气怎么样", Time: 2001}}
+	f.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	if len(agentTexts) != 2 {
+		t.Fatalf("agent 游标去重失败: %+v", agentTexts)
+	}
+}
+
 // TestPollerCursorNoRepeat：黄金样本轮询两轮，同一批记录只触发一次；
 // 新记录到达后仅新指令触发，旧指令不重复。
 func TestPollerCursorNoRepeat(t *testing.T) {

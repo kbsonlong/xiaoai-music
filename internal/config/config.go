@@ -36,6 +36,11 @@ type Config struct {
 	// Empty = QR login only (preferred; credentials never persisted).
 	MinaUsername string
 	MinaPassword string
+	// AgentHookURL 是未识别语音指令的转发地址（Hermes webhook 路由）。
+	// Empty = 不转发（语音仅走内置 Parser）。
+	AgentHookURL string
+	// AgentHookSecret 是 webhook 路由的 HMAC secret（generic V2 签名）。
+	AgentHookSecret string
 }
 
 // Load builds a Config from XM_* environment variables, applying defaults.
@@ -82,6 +87,8 @@ func Load() (*Config, error) {
 	c.DeviceUUID = envStr("XM_DEVICE_UUID", c.DeviceUUID)
 	c.MinaUsername = envStr("XM_MINA_USERNAME", "")
 	c.MinaPassword = os.Getenv("XM_MINA_PASSWORD")
+	c.AgentHookURL = envStr("XM_AGENT_HOOK_URL", "")
+	c.AgentHookSecret = os.Getenv("XM_AGENT_HOOK_SECRET")
 	return c, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -198,6 +199,30 @@ func (s *Server) tools() []tool {
 			Timeout: shortTimeout,
 			Run: func(s *Server, ctx context.Context, _ json.RawMessage) (any, error) {
 				return s.call(ctx, http.MethodPost, "/api/library/rescan", nil)
+			},
+		},
+		{
+			Name: "music_tts",
+			Desc: "让小爱音箱播报一段文字（≤200字，用于回答用户提问或播报提示）",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"text": map[string]any{"type": "string", "description": "要播报的文本"},
+				},
+				"required": []string{"text"},
+			},
+			Timeout: longTimeout,
+			Run: func(s *Server, ctx context.Context, args json.RawMessage) (any, error) {
+				var req struct {
+					Text string `json:"text"`
+				}
+				if err := json.Unmarshal(args, &req); err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(req.Text) == "" {
+					return nil, errors.New("text 必填")
+				}
+				return s.call(ctx, http.MethodPost, "/api/tts", args)
 			},
 		},
 	}

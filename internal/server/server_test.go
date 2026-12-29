@@ -603,6 +603,71 @@ func (s *stubQR) SelectedDevice() *mina.Device {
 }
 
 // 未注入 QRLogin：两个扫码端点都应 501，status 不带 mina 字段。
+// ---- /api/tts（Phase B：Agent 大脑的语音反馈通道）----
+
+// stubTTS 记录 Speak 调用并可注入错误（实现 PoemTTS）。
+type stubTTS struct {
+	mu    sync.Mutex
+	texts []string
+	err   error
+}
+
+func (s *stubTTS) Speak(_ context.Context, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	s.texts = append(s.texts, text)
+	return nil
+}
+
+func TestTTSAPI(t *testing.T) {
+	h := newHarness(t, nil, 15)
+
+	// 未配置 TTS → 503。
+	if code, _ := h.post("/api/tts", `{"text":"你好"}`); code != 503 {
+		t.Fatalf("未配置 TTS 应 503, got %d", code)
+	}
+
+	stub := &stubTTS{}
+	h.srv.SetPoemTTS(stub)
+
+	// 正常播报。
+	code, body := h.post("/api/tts", `{"text":"现在是测试模式"}`)
+	if code != 200 || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("播报应 200, got %d %s", code, body)
+	}
+	stub.mu.Lock()
+	got := append([]string(nil), stub.texts...)
+	stub.mu.Unlock()
+	if len(got) != 1 || got[0] != "现在是测试模式" {
+		t.Fatalf("TTS 收到 %+v", got)
+	}
+
+	// 空文本 → 400。
+	if code, _ := h.post("/api/tts", `{"text":"   "}`); code != 400 {
+		t.Fatalf("空文本应 400, got %d", code)
+	}
+	// 非法 JSON → 400。
+	if code, _ := h.post("/api/tts", `{`); code != 400 {
+		t.Fatalf("非法 JSON 应 400, got %d", code)
+	}
+	// 超长文本 → 400（上限 200 rune）。
+	if code, _ := h.post("/api/tts", `{"text":"`+strings.Repeat("好", 201)+`"}`); code != 400 {
+		t.Fatalf("超长文本应 400, got %d", code)
+	}
+
+	// TTS 失败 → 502。
+	stub.mu.Lock()
+	stub.err = errors.New("miplay down")
+	stub.mu.Unlock()
+	if code, _ := h.post("/api/tts", `{"text":"会失败吗"}`); code != 502 {
+		t.Fatalf("TTS 失败应 502, got %d", code)
+	}
+}
+
+// 未注入 QRLogin：两个扫码端点都应 501，status 不带 mina 字段。
 func TestQREndpointsUnavailable(t *testing.T) {
 	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
 	if code, body := h.post("/api/login/qr/start", ""); code != 501 {
