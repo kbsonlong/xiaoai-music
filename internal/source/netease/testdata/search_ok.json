@@ -1,0 +1,30 @@
+{
+  "result": {
+    "songs": [
+      {
+        "id": 186016,
+        "name": "晴天",
+        "artists": [
+          { "id": 6452, "name": "周杰伦" },
+          { "id": 7742, "name": "杨瑞代" }
+        ],
+        "album": { "id": 18918, "name": "叶惠美" },
+        "duration": 269520,
+        "fee": 8,
+        "popularity": 100
+      },
+      {
+        "id": 456789,
+        "name": "LOVE 2000",
+        "artists": [{ "id": 101, "name": "相川七瀬" }],
+        "album": { "id": 202, "name": "FOXTROT" },
+        "duration": 231000,
+        "fee": 1,
+        "popularity": 55
+      }
+    ],
+    "songCount": 2,
+    "type": 1
+  },
+  "code": 200
+}

@@ -1,0 +1,17 @@
+{
+  "data": [
+    {
+      "id": 456789,
+      "url": "http://m801.music.126.net/trial/20261228/5e58a1d0/13a3/trial_456789.mp3",
+      "size": 483211,
+      "code": 200,
+      "expi": 1200,
+      "type": 128,
+      "md5": "5e58a1d013a3",
+      "freeTrialInfo": { "start": 0, "end": 30000, "whole": 231000 },
+      "level": "standard",
+      "br": 128000
+    }
+  ],
+  "code": 200
+}

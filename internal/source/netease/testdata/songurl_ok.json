@@ -1,0 +1,21 @@
+{
+  "data": [
+    {
+      "id": 186016,
+      "url": "http://m701.music.126.net/20261228114551/28e0f19b31a251bcbcd9b5cbaf9fbc64/jdymusic/obj/wo3DlMO7wRnDukjMhN/8240261860/5626/9b41/e31b8b3dbe42b7c6ba4ba88a25f5be4d.mp3",
+      "size": 4312971,
+      "blockSize": 409610,
+      "code": 200,
+      "expi": 1200,
+      "type": 128,
+      "md5": "e31b8b3dbe42b7c6ba4ba88a25f5be4d",
+      "ce": null,
+      "pod": 50,
+      "freeTrialInfo": null,
+      "level": "standard",
+      "br": 128000,
+      "canExtend": false
+    }
+  ],
+  "code": 200
+}
