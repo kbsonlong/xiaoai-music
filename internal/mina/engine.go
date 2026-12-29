@@ -3,10 +3,13 @@ package mina
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -35,6 +38,7 @@ type Engine struct {
 	Sleep func(time.Duration)
 
 	mu        sync.Mutex
+	selectMu  sync.Mutex
 	session   *Session
 	device    *Device
 	store     *SessionStore
@@ -71,6 +75,11 @@ func NewEngine(opts ...func(*Engine)) (*Engine, error) {
 		return nil, err
 	}
 	e.session = sess
+	if e.DeviceUUID == "" {
+		if err := e.loadSelectedDevice(); err != nil {
+			return nil, err
+		}
+	}
 	return e, nil
 }
 
@@ -87,6 +96,108 @@ func (e *Engine) Session() *Session {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.session
+}
+
+// SessionFresh 判断当前会话是否具有仍在有效期内的 serviceToken。
+func (e *Engine) SessionFresh() bool {
+	e.mu.Lock()
+	s := e.session
+	e.mu.Unlock()
+	return s.fresh(e.Now)
+}
+
+type selectedDeviceFile struct {
+	DeviceID string `json:"deviceId"`
+}
+
+func (e *Engine) selectedDevicePath() string {
+	return filepath.Join(e.DataDir, "selected-device.json")
+}
+
+func (e *Engine) loadSelectedDevice() error {
+	if e.DataDir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(e.selectedDevicePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("mina: 读取目标设备设置: %w", err)
+	}
+	var saved selectedDeviceFile
+	if err := json.Unmarshal(b, &saved); err != nil {
+		return fmt.Errorf("mina: 解析目标设备设置: %w", err)
+	}
+	e.DeviceUUID = strings.TrimSpace(saved.DeviceID)
+	return nil
+}
+
+// SelectedDevice 返回当前已缓存目标音箱的副本。
+func (e *Engine) SelectedDevice() *Device {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.device == nil {
+		return nil
+	}
+	device := *e.device
+	return &device
+}
+
+// SetSelectedDevice 设置并持久化当前目标音箱。
+func (e *Engine) SetSelectedDevice(device Device) error {
+	device.DeviceID = strings.TrimSpace(device.DeviceID)
+	if device.DeviceID == "" {
+		return errors.New("mina: 设备 ID 不能为空")
+	}
+	e.selectMu.Lock()
+	defer e.selectMu.Unlock()
+	if e.DataDir != "" {
+		if err := os.MkdirAll(e.DataDir, 0700); err != nil {
+			return fmt.Errorf("mina: 创建设备设置目录: %w", err)
+		}
+		b, err := json.Marshal(selectedDeviceFile{DeviceID: device.DeviceID})
+		if err != nil {
+			return err
+		}
+		path := e.selectedDevicePath()
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, b, 0600); err != nil {
+			return fmt.Errorf("mina: 保存目标设备设置: %w", err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("mina: 保存目标设备设置: %w", err)
+		}
+	}
+	e.mu.Lock()
+	e.DeviceUUID = device.DeviceID
+	selected := device
+	e.device = &selected
+	e.mu.Unlock()
+	return nil
+}
+
+// SelectDevice 从账号设备列表中校验并选择指定设备。
+func (e *Engine) SelectDevice(deviceID string) (*Device, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, errors.New("mina: 设备 ID 不能为空")
+	}
+	devices, err := e.Devices()
+	if err != nil {
+		return nil, err
+	}
+	for i := range devices {
+		if strings.EqualFold(devices[i].DeviceID, deviceID) {
+			if err := e.SetSelectedDevice(devices[i]); err != nil {
+				return nil, err
+			}
+			selected := devices[i]
+			return &selected, nil
+		}
+	}
+	return nil, errors.New("mina: 找不到指定设备")
 }
 
 // deviceUA 返回带设备指纹的 UA（server.js:4528-4530）。
@@ -255,6 +366,7 @@ func (e *Engine) devicesOnce() ([]Device, error) {
 func (e *Engine) ensureDevice() (*Device, error) {
 	e.mu.Lock()
 	cached := e.device
+	deviceUUID := e.DeviceUUID
 	e.mu.Unlock()
 	if cached != nil {
 		return cached, nil
@@ -267,9 +379,9 @@ func (e *Engine) ensureDevice() (*Device, error) {
 		return nil, fmt.Errorf("mina: 账号下没有可用音箱")
 	}
 	var picked *Device
-	if e.DeviceUUID != "" {
+	if deviceUUID != "" {
 		for i := range devices {
-			if strings.EqualFold(devices[i].DeviceID, e.DeviceUUID) {
+			if strings.EqualFold(devices[i].DeviceID, deviceUUID) {
 				picked = &devices[i]
 				break
 			}

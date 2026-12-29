@@ -532,11 +532,13 @@ func TestVolumeEndpoint(t *testing.T) {
 
 // stubQR 实现 QRLogin（无网络）：固定 QRStart + 状态序列 + 可变会话。
 type stubQR struct {
-	mu      sync.Mutex
-	start   *mina.QRStart
-	states  []mina.QRStatus // 顺序返回，末尾状态驻留
-	i       int
-	session *mina.Session
+	mu       sync.Mutex
+	start    *mina.QRStart
+	states   []mina.QRStatus // 顺序返回，末尾状态驻留
+	i        int
+	session  *mina.Session
+	devices  []mina.Device
+	selected *mina.Device
 }
 
 func (s *stubQR) StartQRLogin() (*mina.QRStart, error) {
@@ -565,6 +567,41 @@ func (s *stubQR) Session() *mina.Session {
 	return s.session
 }
 
+func (s *stubQR) SessionFresh() bool {
+	sess := s.Session()
+	return sess != nil && sess.ServiceToken != "" &&
+		time.Now().UnixMilli()-sess.ObtainedAt < mina.TokenLifetimeMs-mina.TokenRefreshMarginMs
+}
+
+func (s *stubQR) Devices() ([]mina.Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]mina.Device(nil), s.devices...), nil
+}
+
+func (s *stubQR) SelectDevice(id string) (*mina.Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.devices {
+		if s.devices[i].DeviceID == id {
+			selected := s.devices[i]
+			s.selected = &selected
+			return &selected, nil
+		}
+	}
+	return nil, errors.New("设备不存在")
+}
+
+func (s *stubQR) SelectedDevice() *mina.Device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.selected == nil {
+		return nil
+	}
+	selected := *s.selected
+	return &selected
+}
+
 // 未注入 QRLogin：两个扫码端点都应 501，status 不带 mina 字段。
 func TestQREndpointsUnavailable(t *testing.T) {
 	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
@@ -580,7 +617,7 @@ func TestQREndpointsUnavailable(t *testing.T) {
 }
 
 // 注入桩：start 返回二维码字段；status 按序列 waiting→done；mina 字段
-// 随 Session() 从 none 翻转为 ok（UI 卡片显示/隐藏依据）。
+// 随新鲜会话从 none 翻转为 ok（UI 卡片显示/隐藏依据）。
 func TestQREndpointsFlow(t *testing.T) {
 	h := newHarness(t, &stubNet{surl: map[string]int{}}, 15)
 	qr := &stubQR{
@@ -622,9 +659,9 @@ func TestQREndpointsFlow(t *testing.T) {
 		}
 	}
 
-	// 4) 模拟扫码成功（引擎换 token 落盘后 Session() 非空）→ mina = ok
+	// 4) 模拟扫码成功（引擎换 token 落盘后会话有效）→ mina = ok
 	qr.mu.Lock()
-	qr.session = &mina.Session{UserID: "123"}
+	qr.session = &mina.Session{UserID: "123", ServiceToken: "test-token", ObtainedAt: time.Now().UnixMilli()}
 	qr.mu.Unlock()
 	if _, body := h.get("/api/status"); !strings.Contains(body, `"mina":"ok"`) {
 		t.Fatalf("有会话后 status.mina 应为 ok: %s", body)

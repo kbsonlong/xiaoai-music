@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/kbsonlong/xiaoai-music/internal/mina"
@@ -12,7 +14,10 @@ import (
 type QRLogin interface {
 	StartQRLogin() (*mina.QRStart, error)
 	PollQRLogin() mina.QRStatus
-	Session() *mina.Session
+	SessionFresh() bool
+	Devices() ([]mina.Device, error)
+	SelectDevice(string) (*mina.Device, error)
+	SelectedDevice() *mina.Device
 }
 
 // SetQRLogin 注入扫码登录实现（路由静态注册，注入任意时刻生效）。
@@ -66,13 +71,89 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// minaState 返回 /api/status 的登录态字段：ok=有会话；none=无会话
-// （UI 据此显示扫码登录卡片）。未注入引擎时返回空（省略字段）。
+func (s *Server) handleDevices(w http.ResponseWriter, _ *http.Request) {
+	if s.qr == nil {
+		writeErr(w, http.StatusNotImplemented, "设备列表不可用（未注入小米引擎）")
+		return
+	}
+	if !s.qr.SessionFresh() {
+		writeErr(w, http.StatusUnauthorized, "小米账号未登录，请先扫码登录")
+		return
+	}
+	devices, err := s.qr.Devices()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "获取音箱列表失败: "+err.Error())
+		return
+	}
+	selectedID := ""
+	if selected := s.qr.SelectedDevice(); selected != nil {
+		selectedID = selected.DeviceID
+	}
+	out := make([]deviceOption, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, deviceOption{
+			DeviceID: d.DeviceID,
+			Name:     d.DisplayName(),
+			Model:    d.Model,
+			Hardware: d.Hardware,
+			Presence: d.Presence,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out, "selectedDeviceId": selectedID})
+}
+
+type deviceOption struct {
+	DeviceID string `json:"deviceId"`
+	Name     string `json:"name"`
+	Model    string `json:"model"`
+	Hardware string `json:"hardware"`
+	Presence string `json:"presence"`
+}
+
+type deviceSelectRequest struct {
+	DeviceID string `json:"deviceId"`
+}
+
+func (s *Server) handleDeviceSelect(w http.ResponseWriter, r *http.Request) {
+	if s.qr == nil {
+		writeErr(w, http.StatusNotImplemented, "设备选择不可用（未注入小米引擎）")
+		return
+	}
+	if !s.qr.SessionFresh() {
+		writeErr(w, http.StatusUnauthorized, "小米账号未登录，请先扫码登录")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req deviceSelectRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		writeErr(w, http.StatusBadRequest, "deviceId 不能为空")
+		return
+	}
+	device, err := s.qr.SelectDevice(req.DeviceID)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "选择音箱失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device": deviceOption{
+		DeviceID: device.DeviceID,
+		Name:     device.DisplayName(),
+		Model:    device.Model,
+		Hardware: device.Hardware,
+		Presence: device.Presence,
+	}})
+}
+
+// minaState 返回 /api/status 的登录态字段：只有有效 serviceToken 才为 ok；
+// 无效或缺失会话返回 none（UI 据此显示扫码登录卡片）。未注入引擎时省略字段。
 func (s *Server) minaState() string {
 	if s.qr == nil {
 		return ""
 	}
-	if s.qr.Session() != nil {
+	if s.qr.SessionFresh() {
 		return "ok"
 	}
 	return "none"

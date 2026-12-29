@@ -39,6 +39,8 @@ type ConversationEndpoint struct {
 	DeviceID string
 	// Cookie 经 TokenProvider 注入；出错则 Fetch 失败，不裸发请求。
 	Cookie TokenProvider
+	// Target 动态返回当前选择的音箱；为空时使用 Hardware/DeviceID 固定值。
+	Target func() (hardware, deviceID string)
 	// HTTP 可注入自定义客户端；UA 仿米家 App。
 	HTTP *http.Client
 	UA   string
@@ -64,14 +66,21 @@ func (e *ConversationEndpoint) Fetch(ctx context.Context) ([]Record, error) {
 	if err != nil {
 		return nil, fmt.Errorf("voice: 取 cookie: %w", err)
 	}
+	hardware, deviceID := e.Hardware, e.DeviceID
+	if e.Target != nil {
+		hardware, deviceID = e.Target()
+	}
+	if hardware == "" || deviceID == "" {
+		return nil, errors.New("voice: 尚未选择目标音箱")
+	}
 	base := e.BaseURL
 	if base == "" {
 		base = "https://userprofile.mina.mi.com"
 	}
 	u := base + "/device_profile/v2/conversation?" + url.Values{
 		"source":   {"dialog"},
-		"hardware": {e.Hardware},
-		"uid":      {e.DeviceID},
+		"hardware": {hardware},
+		"uid":      {deviceID},
 		"limit":    {"10"},
 	}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -105,8 +114,11 @@ func (e *ConversationEndpoint) Fetch(ctx context.Context) ([]Record, error) {
 	return cr.Data.GetDeRecord, nil
 }
 
-// Handler 是指令回调（Task 15 接执行引擎）。
 type Handler func(Command)
+
+// RecordHandler 消费一条新对话记录。返回 true 时本条记录不会再被
+// Parser 当成常规点歌/控制指令执行（如古诗背诵期间避免误触发点歌）。
+type RecordHandler func(Record) (consumed bool)
 
 // backoffCap 是连续失败退避的最大倍数（8x 间隔封顶，约 24s@3s）。
 const backoffCap = 8
@@ -131,6 +143,7 @@ type Poller struct {
 	fetch    Fetcher
 	interval time.Duration
 	handler  Handler
+	onRecord RecordHandler
 
 	mu        sync.Mutex
 	started   bool // loop 是否已启动（与 stopped 互斥保护，防 Start/Close 竞态双关 done）
@@ -153,6 +166,12 @@ func WithFetcher(f Fetcher) PollerOption { return func(p *Poller) { p.fetch = f 
 
 // WithParser 覆写指令解析器（共享已追加自定义规则的实例）。
 func WithParser(pr *Parser) PollerOption { return func(p *Poller) { p.parser = pr } }
+
+// WithRecordHandler 在每条新云端对话记录上调用；返回 true 会阻止该记录
+// 继续作为常规音乐指令执行。处理函数必须快速返回，不能同步执行网络 I/O。
+func WithRecordHandler(h RecordHandler) PollerOption {
+	return func(p *Poller) { p.onRecord = h }
+}
 
 // WithInterval 覆写轮询间隔。
 func WithInterval(d time.Duration) PollerOption { return func(p *Poller) { p.interval = d } }
@@ -258,6 +277,10 @@ func (p *Poller) pollOnce() {
 			continue
 		}
 		p.lastQuery, p.lastTime = r.Query, r.Time
+		consumed := p.onRecord != nil && p.onRecord(r)
+		if consumed {
+			continue
+		}
 		if cmd, ok := p.parser.Parse(r.Query); ok {
 			p.handler(cmd)
 		}

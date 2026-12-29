@@ -10,6 +10,7 @@ import (
 
 	"github.com/kbsonlong/xiaoai-music/internal/arbiter"
 	"github.com/kbsonlong/xiaoai-music/internal/library"
+	"github.com/kbsonlong/xiaoai-music/internal/voice"
 )
 
 // resolveTimeout 是 /api/play 解析（在线搜索+取链）的硬超时。
@@ -24,11 +25,22 @@ type Server struct {
 
 	qr     QRLogin            // 扫码登录实现（*mina.Engine），可为 nil
 	qrPoll qrPollSingleFlight // PollQRLogin 单飞闸（30s 长轮询防堆叠）
+	poem   *poemSessions
 }
 
 // New 构造 HTTP 服务。
 func New(ctl *Controller, lib *library.Library, arb *arbiter.Arbiter) *Server {
 	return &Server{ctl: ctl, lib: lib, arb: arb}
+}
+
+// SetPoemTTS 为古诗课堂设置小爱音箱播报器。
+func (s *Server) SetPoemTTS(tts PoemTTS) {
+	s.poem = newPoemSessions(tts)
+}
+
+// PoemRecordHandler 将新云端对话记录交给古诗课堂；未配置课堂时正常交给 Parser。
+func (s *Server) PoemRecordHandler(r voice.Record) bool {
+	return s.poem != nil && s.poem.acceptRecord(r)
 }
 
 // Handler 返回全部路由（含 /health 与 /audio/）。
@@ -43,7 +55,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("POST /api/login/qr/start", s.handleQRStart)
 	mux.HandleFunc("GET /api/login/qr/status", s.handleQRPoll)
+	mux.HandleFunc("GET /api/devices", s.handleDevices)
+	mux.HandleFunc("POST /api/device/select", s.handleDeviceSelect)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
+	mux.HandleFunc("POST /api/poem/session/start", s.handlePoemStart)
+	mux.HandleFunc("GET /api/poem/session", s.handlePoemSession)
+	mux.HandleFunc("POST /api/poem/session/stop", s.handlePoemStop)
 	mux.Handle("GET /audio/", s.lib.AudioHandler())
 	mux.HandleFunc("GET /health", handleHealth)
 	return mux

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -78,15 +79,32 @@ func main() {
 	} else if len(devs) == 0 {
 		log.Printf("账号下没有在线音箱，语音指令不可用")
 	} else {
-		dev := devs[0]
-		for _, d := range devs { // 指定了 UUID 就精确匹配
-			if d.DeviceID == cfg.DeviceUUID {
-				dev = d
-				break
+		var dev *mina.Device
+		if engine.DeviceUUID != "" {
+			for i := range devs {
+				if strings.EqualFold(devs[i].DeviceID, engine.DeviceUUID) {
+					dev = &devs[i]
+					break
+				}
 			}
 		}
-		hardware, deviceID = dev.Hardware, dev.DeviceID
-		log.Printf("目标音箱: %s (%s)", dev.Name, dev.Hardware)
+		if dev == nil {
+			for i := range devs {
+				if devs[i].Online() {
+					dev = &devs[i]
+					break
+				}
+			}
+		}
+		if dev == nil {
+			dev = &devs[0]
+		}
+		if err := engine.SetSelectedDevice(*dev); err != nil {
+			log.Printf("保存目标音箱失败: %v", err)
+		} else {
+			hardware, deviceID = dev.Hardware, dev.DeviceID
+			log.Printf("目标音箱: %s (%s)", dev.DisplayName(), dev.Hardware)
+		}
 	}
 
 	// 5) 仲裁者：唯一允许向音箱推流的组件。cfg.Volume<0 表示不自动设音量。
@@ -98,23 +116,31 @@ func main() {
 	ctl := server.NewController(arb, res, cfg.Volume, nil)
 	ctl.Start()
 
-	// 7) 语音轮询：对话记录 → Parser → Dispatch（异步入队，快速返回）。
+	// 7) 语音轮询：云端对话优先交给进行中的古诗课，其余记录交给 Parser。
+	apiSrv := server.New(ctl, lib, arb)
+	apiSrv.SetPoemTTS(server.NewMiPlayTTS(""))
 	token := server.MinaTokenProvider(engine)
 	poller := voice.NewPoller(
 		voice.WithInterval(cfg.VoicePollInterval),
 		voice.WithFetcher(&voice.ConversationEndpoint{
 			Hardware: hardware,
 			DeviceID: deviceID,
-			Cookie:   token,
+			Target: func() (string, string) {
+				if dev := engine.SelectedDevice(); dev != nil {
+					return dev.Hardware, dev.DeviceID
+				}
+				return hardware, deviceID
+			},
+			Cookie: token,
 		}),
 		voice.WithHandler(ctl.Dispatch),
+		voice.WithRecordHandler(apiSrv.PoemRecordHandler),
 	)
 	poller.Start()
 
 	// 8) HTTP 服务：/api/*、/audio/、/health 走 server.Handler()；
 	// 其余 GET 路径回落到 go:embed 的单页 Web UI（Task 17）。
 	addr := ":" + strconv.Itoa(cfg.Port)
-	apiSrv := server.New(ctl, lib, arb)
 	// 扫码登录端点：*mina.Engine 实现 server.QRLogin 接口（Task 19+）。
 	apiSrv.SetQRLogin(engine)
 	api := apiSrv.Handler()
